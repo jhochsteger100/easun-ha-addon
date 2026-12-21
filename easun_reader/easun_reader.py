@@ -8,9 +8,72 @@ import time
 import queue
 from datetime import datetime, timezone
 
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo("Europe/Vienna")
+except Exception:
+    LOCAL_TZ = None
+
 import serial
 
 COMMAND_QUEUE = queue.Queue()
+
+# ---------------------------------------------------------------------------
+# Zeit-Helfer (lokale Zeit & fehlertolerantes Parsing)
+# ---------------------------------------------------------------------------
+
+def local_now():
+    return datetime.now(LOCAL_TZ) if LOCAL_TZ else datetime.now()
+
+def format_hgen_datetime(date_str: str, time_str: str):
+    try:
+        dt = datetime.strptime(f"{date_str.strip()} {time_str.strip()}", "%y%m%d %H:%M")
+        return dt.strftime("%d.%m.%Y %H:%M")
+    except ValueError:
+        return None
+
+def build_set_time_cmd(val: str) -> str:
+    s = val.strip()
+    if not s:
+        raise ValueError("Leere Eingabe – kein Zeitbefehl gesendet.")
+
+    if s.lower() in ("jetzt", "now"):
+        dt = local_now()
+    elif s.isdigit() and len(s) == 12:
+        dt = datetime.strptime(s, "%y%m%d%H%M%S")
+    else:
+        s_norm = " ".join(s.replace("T", " ").split())
+        dt = None
+        for fmt in (
+            "%d.%m.%Y %H:%M:%S",
+            "%d.%m.%Y %H:%M",
+            "%d.%m.%y %H:%M:%S",
+            "%d.%m.%y %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M",
+        ):
+            try:
+                dt = datetime.strptime(s_norm, fmt)
+                break
+            except ValueError:
+                continue
+
+        if dt is None:
+            today = local_now()
+            for fmt in ("%H:%M:%S", "%H:%M"):
+                try:
+                    t = datetime.strptime(s_norm, fmt)
+                    dt = today.replace(hour=t.hour, minute=t.minute, second=t.second, microsecond=0)
+                    break
+                except ValueError:
+                    continue
+
+        if dt is None:
+            raise ValueError(
+                f"Ungültiges Zeitformat: {val!r} (erlaubt z. B. '12:05', '21.12.2026 12:05', '2026-12-21 12:05:00', 'jetzt')"
+            )
+
+    return f"^S???DAT{dt.strftime('%y%m%d%H%M%S')}"
 
 # ---------------------------------------------------------------------------
 # Steuerbefehle (Korrigierte PI30 Befehle inklusive korrekter Ladespannungen)
@@ -50,12 +113,10 @@ COMMAND_MAP = {
         "Enable": "PEa",
         "Disable": "PEd",
     },
-    # Systemzeit setzen (akzeptiert "YYYY-MM-DD HH:MM:SS", "YYYY-MM-DD HH:MM" oder "YYMMDDHHMMSS")
-    "set_time": lambda val: (
-        f"^S???DAT{datetime.strptime(val.strip(), '%Y-%m-%d %H:%M:%S' if len(val.strip()) > 16 else '%Y-%m-%d %H:%M').strftime('%y%m%d%H%M%S')}"
-        if "-" in val
-        else f"^S???DAT{val.strip()}"
-    ),
+    # Systemzeit setzen & 1-Klick-Zeitbefehle
+    "set_time": build_set_time_cmd,
+    "sync_time_now": lambda _val: f"^S???DAT{local_now().strftime('%y%m%d%H%M%S')}",
+    "set_time_1205": lambda _val: f"^S???DAT{local_now().replace(hour=12, minute=5, second=0, microsecond=0).strftime('%y%m%d%H%M%S')}",
     # Spannungs- und Schwellenwerte (Menüs 12, 13, 17, 24, 26, 27, 29)
     "back_to_grid_voltage": lambda val: f"V{int(float(val)*10):04d}",
     "back_to_battery_voltage": lambda val: f"FUL{int(float(val)*10):03d}",
@@ -193,25 +254,25 @@ def crc_pi30(command):
                 crc = ((crc << 1) ^ 0x1021) & 0xFFFF
             else:
                 crc = (crc << 1) & 0xFFFF
-    
+
     crc_high = (crc >> 8) & 0xFF
     crc_low = crc & 0xFF
-    
+
     if crc_high in (0x28, 0x0D, 0x0A): crc_high += 1
     if crc_low in (0x28, 0x0D, 0x0A): crc_low += 1
-        
+
     return bytes([crc_high, crc_low])
 
 def query(ser, command):
     ser.reset_input_buffer()
-    
+
     # Aktualisierte Befehlspräfixe mit CRC-Berechnung inklusive BUHV, BFV und ^S???DAT
     if command.startswith(("POP", "PCP", "PGR", "MUCH", "MCHG", "PE", "V", "FUL", "PBD", "PBC", "BUHV", "BFV", "CUT", "^S???DAT")):
         crc_bytes = crc_pi30(command)
         request = command.encode("ascii") + crc_bytes + b"\r"
     else:
         request = (command + "\r").encode("ascii")
-    
+
     ser.write(request)
     ser.flush()
 
@@ -239,7 +300,7 @@ def poll_inverter(ser):
             successful += 1
         except Exception as exc:
             errors[command] = str(exc)
-        
+
         time.sleep(0.10)
 
     result["_raw"] = raw
@@ -263,7 +324,7 @@ def on_message(client, userdata, msg):
     print(f"Received command: {msg.topic} -> {payload}")
 
 # ---------------------------------------------------------------------------
-# SENSORS, SELECTS, NUMBERS & TEXTS
+# SENSORS, SELECTS, NUMBERS, TEXTS & BUTTONS
 # ---------------------------------------------------------------------------
 SENSORS = {
     "output_voltage": {"name": "Output voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
@@ -274,28 +335,28 @@ SENSORS = {
     "output_current": {"name": "Output current", "unit": "A", "device_class": "current", "state_class": "measurement"},
     "dc_bus_voltage": {"name": "DC bus voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
     "rated_power": {"name": "Rated power", "unit": "VA", "entity_category": "diagnostic"},
-    
+
     "grid_voltage": {"name": "Grid voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
     "grid_frequency": {"name": "Grid frequency", "unit": "Hz", "device_class": "frequency", "state_class": "measurement"},
     "grid_active_power": {"name": "Netzleistung (Bezug/Einspeisung)", "unit": "W", "device_class": "power", "state_class": "measurement"},
-    
+
     "battery_voltage": {"name": "Battery voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
     "battery_capacity": {"name": "Battery capacity", "unit": "%", "device_class": "battery", "state_class": "measurement"},
-    
+
     "pv_voltage": {"name": "PV voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
     "pv_current": {"name": "PV current", "unit": "A", "device_class": "current", "state_class": "measurement"},
     "pv_power": {"name": "PV power", "unit": "W", "device_class": "power", "state_class": "measurement"},
-    
+
     "pv_temperature": {"name": "PV temperature", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
     "inverter_temperature": {"name": "Inverter temperature", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
     "boost_temperature": {"name": "Boost temperature", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
-    
+
     "pv_energy_today": {"name": "PV energy today", "unit": "kWh", "device_class": "energy", "state_class": "total"},
     "pv_energy_total": {"name": "PV energy total", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
 
     "inverter_date": {"name": "Wechselrichter Datum", "icon": "mdi:calendar", "entity_category": "diagnostic"},
     "inverter_time": {"name": "Wechselrichter Uhrzeit", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
-    
+
     "output_status_code": {"name": "Output status code", "entity_category": "diagnostic"},
     "software_version": {"name": "Software version", "entity_category": "diagnostic"},
 }
@@ -321,9 +382,20 @@ NUMBERS = {
 
 TEXTS = {
     "set_time": {
-        "name": "Datum & Zeit senden (YYYY-MM-DD HH:MM:SS)",
+        "name": "Uhrzeit setzen (z. B. 12:05 oder 21.12.2026 12:05)",
         "icon": "mdi:clock-edit-outline",
         "mode": "text",
+    },
+}
+
+BUTTONS = {
+    "set_time_1205": {
+        "name": "AC-Fenster 12:05 setzen",
+        "icon": "mdi:power-plug",
+    },
+    "sync_time_now": {
+        "name": "Uhr auf Echtzeit synchronisieren",
+        "icon": "mdi:clock-check-outline",
     },
 }
 
@@ -336,7 +408,7 @@ def create_mqtt_client(args):
 
     if args.mqtt_user:
         client.username_pw_set(args.mqtt_user, args.mqtt_password)
-    
+
     client.user_data_set({"mqtt_topic": args.mqtt_topic})
     client.on_connect = on_connect
     client.on_message = on_message
@@ -420,6 +492,17 @@ def publish_discovery(client, args):
         }
         client.publish(f"{args.discovery_prefix}/text/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
 
+    for key, btn in BUTTONS.items():
+        config = {
+            "name": btn["name"],
+            "unique_id": f"{args.device_id}_{key}",
+            "command_topic": f"{args.mqtt_topic}/set/{key}",
+            "icon": btn["icon"],
+            "availability_topic": availability_topic,
+            "device": device,
+        }
+        client.publish(f"{args.discovery_prefix}/button/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Read/Write EASUN SMT-III inverter over RS232")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -470,7 +553,7 @@ def main():
                 while not COMMAND_QUEUE.empty():
                     topic, payload = COMMAND_QUEUE.get()
                     command_key = topic.split("/")[-1]
-                    
+
                     rs232_cmd = None
                     if command_key in COMMAND_MAP:
                         mapping = COMMAND_MAP[command_key]
@@ -487,22 +570,31 @@ def main():
                             print(f"Sende Befehl an Inverter: {rs232_cmd}")
                             response = query(ser, rs232_cmd)
                             print(f"Antwort: {response}")
-                            if "ACK" in response or response.startswith("^1"):
+                            if "ACK" in response or response.strip().startswith("^1"):
                                 if command_key in NUMBERS:
                                     state[command_key] = float(payload)
+                                elif command_key in ("set_time", "sync_time_now", "set_time_1205"):
+                                    ts_raw = rs232_cmd[len("^S???DAT"):]
+                                    state["set_time"] = datetime.strptime(ts_raw, "%y%m%d%H%M%S").strftime("%d.%m.%Y %H:%M:%S")
                                 else:
                                     state[command_key] = payload
                         except Exception as e:
                             print(f"Fehler beim Senden von {rs232_cmd}: {e}")
                     else:
                         print(f"Unbekannter Befehl: {command_key} -> {payload}")
-                    
+
                     time.sleep(0.5)
 
                 data, successful = poll_inverter(ser)
                 for key, value in data.items():
                     if key not in ("_raw", "_errors"):
                         state[key] = value
+
+                # Textfeld nach dem ersten Poll einmalig mit der aktuellen Wechselrichter-Zeit vorbelegen
+                if not state["set_time"] and data.get("inverter_date") and data.get("inverter_time"):
+                    formatted = format_hgen_datetime(data["inverter_date"], data["inverter_time"])
+                    if formatted:
+                        state["set_time"] = formatted
 
                 state["_raw"] = data.get("_raw", {})
                 if "_errors" in data:
