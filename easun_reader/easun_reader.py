@@ -292,6 +292,9 @@ SENSORS = {
     
     "pv_energy_today": {"name": "PV energy today", "unit": "kWh", "device_class": "energy", "state_class": "total"},
     "pv_energy_total": {"name": "PV energy total", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
+
+    "inverter_date": {"name": "Wechselrichter Datum", "icon": "mdi:calendar", "entity_category": "diagnostic"},
+    "inverter_time": {"name": "Wechselrichter Uhrzeit", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
     
     "output_status_code": {"name": "Output status code", "entity_category": "diagnostic"},
     "software_version": {"name": "Software version", "entity_category": "diagnostic"},
@@ -357,7 +360,7 @@ def publish_discovery(client, args):
             "availability_topic": availability_topic,
             "device": device,
         }
-        for attr in ["unit_of_measurement", "device_class", "state_class", "entity_category"]:
+        for attr in ["unit_of_measurement", "device_class", "state_class", "entity_category", "icon"]:
             if attr.replace("_of_measurement", "") in sensor:
                 config[attr] = sensor[attr.replace("_of_measurement", "")]
 
