@@ -50,6 +50,12 @@ COMMAND_MAP = {
         "Enable": "PEa",
         "Disable": "PEd",
     },
+    # Systemzeit setzen (akzeptiert "YYYY-MM-DD HH:MM:SS" oder "YYMMDDHHMMSS")
+    "set_time": lambda val: (
+        f"^S???DAT{datetime.strptime(val.strip(), '%Y-%m-%d %H:%M:%S').strftime('%y%m%d%H%M%S')}"
+        if "-" in val
+        else f"^S???DAT{val.strip()}"
+    ),
     # Spannungs- und Schwellenwerte (Menüs 12, 13, 17, 24, 26, 27, 29)
     "back_to_grid_voltage": lambda val: f"V{int(float(val)*10):04d}",
     "back_to_battery_voltage": lambda val: f"FUL{int(float(val)*10):03d}",
@@ -199,8 +205,8 @@ def crc_pi30(command):
 def query(ser, command):
     ser.reset_input_buffer()
     
-    # Aktualisierte Befehlspräfixe mit CRC-Berechnung inklusive BUHV und BFV
-    if command.startswith(("POP", "PCP", "PGR", "MUCH", "MCHG", "PE", "V", "FUL", "PBD", "PBC", "BUHV", "BFV", "CUT")):
+    # Aktualisierte Befehlspräfixe mit CRC-Berechnung inklusive BUHV, BFV und ^S???DAT
+    if command.startswith(("POP", "PCP", "PGR", "MUCH", "MCHG", "PE", "V", "FUL", "PBD", "PBC", "BUHV", "BFV", "CUT", "^S???DAT")):
         crc_bytes = crc_pi30(command)
         request = command.encode("ascii") + crc_bytes + b"\r"
     else:
@@ -455,10 +461,10 @@ def main():
                             print(f"Sende Befehl an Inverter: {rs232_cmd}")
                             response = query(ser, rs232_cmd)
                             print(f"Antwort: {response}")
-                            if "ACK" in response:
+                            if "ACK" in response or response.startswith("^1"):
                                 if command_key in NUMBERS:
                                     state[command_key] = float(payload)
-                                else:
+                                elif command_key != "set_time":
                                     state[command_key] = payload
                         except Exception as e:
                             print(f"Fehler beim Senden von {rs232_cmd}: {e}")
@@ -477,6 +483,9 @@ def main():
                     state["_errors"] = data["_errors"]
                 else:
                     state.pop("_errors", None)
+
+                if args.stdout:
+                    print(json.dumps(data, indent=2), flush=True)
 
                 if mqtt_client:
                     if successful:
