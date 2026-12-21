@@ -50,9 +50,9 @@ COMMAND_MAP = {
         "Enable": "PEa",
         "Disable": "PEd",
     },
-    # Systemzeit setzen (akzeptiert "YYYY-MM-DD HH:MM:SS" oder "YYMMDDHHMMSS")
+    # Systemzeit setzen (akzeptiert "YYYY-MM-DD HH:MM:SS", "YYYY-MM-DD HH:MM" oder "YYMMDDHHMMSS")
     "set_time": lambda val: (
-        f"^S???DAT{datetime.strptime(val.strip(), '%Y-%m-%d %H:%M:%S').strftime('%y%m%d%H%M%S')}"
+        f"^S???DAT{datetime.strptime(val.strip(), '%Y-%m-%d %H:%M:%S' if len(val.strip()) > 16 else '%Y-%m-%d %H:%M').strftime('%y%m%d%H%M%S')}"
         if "-" in val
         else f"^S???DAT{val.strip()}"
     ),
@@ -263,7 +263,7 @@ def on_message(client, userdata, msg):
     print(f"Received command: {msg.topic} -> {payload}")
 
 # ---------------------------------------------------------------------------
-# SENSORS, SELECTS & NUMBERS
+# SENSORS, SELECTS, NUMBERS & TEXTS
 # ---------------------------------------------------------------------------
 SENSORS = {
     "output_voltage": {"name": "Output voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
@@ -317,6 +317,14 @@ NUMBERS = {
     "bulk_charging_voltage": {"name": "Menü 26: Bulk Ladespannung (CV)", "min": 24.0, "max": 30.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-charging-100"},
     "floating_charging_voltage": {"name": "Menü 27: Floating Ladespannung", "min": 24.0, "max": 30.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-charging-outline"},
     "low_dc_cutoff_voltage": {"name": "Menü 29: Low DC Abschaltspannung", "min": 20.0, "max": 26.0, "step": 0.1, "unit": "V", "icon": "mdi:power-plug-off"},
+}
+
+TEXTS = {
+    "set_time": {
+        "name": "Datum & Zeit senden (YYYY-MM-DD HH:MM:SS)",
+        "icon": "mdi:clock-edit-outline",
+        "mode": "text",
+    },
 }
 
 def create_mqtt_client(args):
@@ -398,6 +406,20 @@ def publish_discovery(client, args):
         }
         client.publish(f"{args.discovery_prefix}/number/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
 
+    for key, txt in TEXTS.items():
+        config = {
+            "name": txt["name"],
+            "unique_id": f"{args.device_id}_{key}",
+            "state_topic": state_topic,
+            "command_topic": f"{args.mqtt_topic}/set/{key}",
+            "value_template": "{{ value_json." + key + " }}",
+            "mode": txt["mode"],
+            "icon": txt["icon"],
+            "availability_topic": availability_topic,
+            "device": device,
+        }
+        client.publish(f"{args.discovery_prefix}/text/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Read/Write EASUN SMT-III inverter over RS232")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -429,6 +451,7 @@ def main():
         "max_utility_charge_current": "20A",
         "max_total_charge_current": "50A",
         "eco_mode": "Disable",
+        "set_time": "",
         "back_to_grid_voltage": 23.0,
         "back_to_battery_voltage": 27.0,
         "battery_reboot_voltage": 23.5,
@@ -467,7 +490,7 @@ def main():
                             if "ACK" in response or response.startswith("^1"):
                                 if command_key in NUMBERS:
                                     state[command_key] = float(payload)
-                                elif command_key != "set_time":
+                                else:
                                     state[command_key] = payload
                         except Exception as e:
                             print(f"Fehler beim Senden von {rs232_cmd}: {e}")
