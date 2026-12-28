@@ -3,9 +3,8 @@
 import argparse
 import json
 import os
-import sys
-import time
 import queue
+import time
 from datetime import datetime, timezone
 
 try:
@@ -16,14 +15,32 @@ except Exception:
 
 import serial
 
+DEFAULT_PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_AQ02YZQL-if00-port0"
 COMMAND_QUEUE = queue.Queue()
 
+# Zuordnung der HEEP1-Codes (f[0], f[5]) – bitte einmalig gegen das Display prüfen
+OUTPUT_PRIORITY_BY_CODE = {"0": "SUB", "1": "SBU", "2": "SUF", "3": "PEC"}
+CHARGER_PRIORITY_BY_CODE = {"0": "CSO", "1": "SNU", "2": "0S0", "3": "Sot"}
+
+# Alte, nicht unterstützte/unsichere HA-Entities beim Start aufräumen
+DEPRECATED_ENTITIES = [
+    ("select", "eco_mode"),
+    ("number", "battery_reboot_voltage"),
+    ("number", "battery_low_voltage"),
+]
+
 # ---------------------------------------------------------------------------
-# Zeit-Helfer (lokale Zeit & fehlertolerantes Parsing)
+# Zeit- und Zahlen-Helfer
 # ---------------------------------------------------------------------------
 
 def local_now():
     return datetime.now(LOCAL_TZ) if LOCAL_TZ else datetime.now()
+
+def parse_float(val) -> float:
+    return float(str(val).strip().replace(",", "."))
+
+def fmt_voltage(prefix: str, val) -> str:
+    return f"{prefix}{parse_float(val):04.1f}"
 
 def format_hgen_datetime(date_str: str, time_str: str):
     try:
@@ -70,78 +87,75 @@ def build_set_time_cmd(val: str) -> str:
 
         if dt is None:
             raise ValueError(
-                f"Ungültiges Zeitformat: {val!r} (erlaubt z. B. '12:05', '21.12.2026 12:05', '2026-12-21 12:05:00', 'jetzt')"
+                f"Ungültiges Zeitformat: {val!r} (z. B. '12:05', '28.12.2026 12:05', 'jetzt')"
             )
 
-    return f"^S???DAT{dt.strftime('%y%m%d%H%M%S')}"
+    return f"DAT{dt.strftime('%y%m%d%H%M%S')}"
 
 # ---------------------------------------------------------------------------
-# Steuerbefehle (Korrigierte PI30 Befehle inklusive korrekter Ladespannungen)
+# Steuerbefehle (PI30 mit CRC)
 # ---------------------------------------------------------------------------
 COMMAND_MAP = {
+    # --- Bestätigte Formate (mit ACK auf FW 0020.04) ---
     "output_priority": {
-        "SUB": "POP00",
-        "SBU": "POP01",
-        "SUF": "POP02",
-        "PEC": "POP03",
+        "SUB": "POP00",  # ACK bestätigt
+        "SBU": "POP01",  # noch gegen Display prüfen
+        "SUF": "POP02",  # ACK bestätigt
+        "PEC": "POP03",  # noch gegen Display prüfen
     },
     "charger_priority": {
-        "CSO": "PCP00",
-        "SNU": "PCP01",
-        "0S0": "PCP02",
-        "Sot": "PCP03",
-    },
-    "ac_input_range": {
-        "Appliance (APL)": "PGR00",
-        "UPS": "PGR01",
+        "CSO": "PCP00",  # noch gegen Display prüfen
+        "SNU": "PCP01",  # ACK bestätigt
+        "0S0": "PCP02",  # ACK bestätigt (Label am Display prüfen: evtl. OSO)
+        "Sot": "PCP03",  # noch gegen Display prüfen
     },
     "max_utility_charge_current": {
         "2A": "MUCHGC002",
         "10A": "MUCHGC010",
         "20A": "MUCHGC020",
-        "30A": "MUCHGC030",
+        "30A": "MUCHGC030",  # ACK bestätigt
     },
+    # 60A bewusst weggelassen (EA-24V-100Ah Datenblatt-Limit: 50A)
     "max_total_charge_current": {
-        "10A": "MCHGC010",
-        "20A": "MCHGC020",
-        "30A": "MCHGC030",
-        "40A": "MCHGC040",
-        "50A": "MCHGC050",
-        "60A": "MCHGC060",
+        "10A": "MNCHGC010",
+        "20A": "MNCHGC020",
+        "30A": "MNCHGC030",
+        "40A": "MNCHGC040",
+        "50A": "MNCHGC050",  # ACK bestätigt (3-stellig, ohne Geräte-Index 0)
     },
-    "eco_mode": {
-        "Enable": "PEa",
-        "Disable": "PEd",
+    "bulk_charging_voltage": lambda val: fmt_voltage("PCVV", val),       # ACK bestätigt (PCVV28.8)
+    "floating_charging_voltage": lambda val: fmt_voltage("PBFT", val),   # ACK + HEEP1[15] bestätigt
+
+    # --- Standard-PI30, auf FW 0020.04 noch ungetestet (NAK wird sauber abgefangen) ---
+    "ac_input_range": {
+        "Appliance (APL)": "PGR00",
+        "UPS": "PGR01",
     },
-    # Systemzeit setzen & 1-Klick-Zeitbefehle
+    "back_to_grid_voltage": lambda val: fmt_voltage("PBCV", val),
+    "back_to_battery_voltage": lambda val: fmt_voltage("PBDV", val),
+    "low_dc_cutoff_voltage": lambda val: fmt_voltage("PSDV", val),
     "set_time": build_set_time_cmd,
-    "sync_time_now": lambda _val: f"^S???DAT{local_now().strftime('%y%m%d%H%M%S')}",
-    "set_time_1205": lambda _val: f"^S???DAT{local_now().replace(hour=12, minute=5, second=0, microsecond=0).strftime('%y%m%d%H%M%S')}",
-    # Spannungs- und Schwellenwerte (Menüs 12, 13, 17, 24, 26, 27, 29)
-    "back_to_grid_voltage": lambda val: f"V{int(float(val)*10):04d}",
-    "back_to_battery_voltage": lambda val: f"FUL{int(float(val)*10):03d}",
-    "battery_reboot_voltage": lambda val: f"PBD{int(float(val)*10):03d}",
-    "battery_low_voltage": lambda val: f"PBC{int(float(val)*10):03d}",
-    "bulk_charging_voltage": lambda val: f"BUHV{int(float(val)*10):03d}",      # Korrigiert von BVC auf BUHV
-    "floating_charging_voltage": lambda val: f"BFV{int(float(val)*10):03d}",    # Korrigiert von BVF auf BFV
-    "low_dc_cutoff_voltage": lambda val: f"CUT{int(float(val)*10):03d}",
+    "sync_time_now": lambda _val: f"DAT{local_now().strftime('%y%m%d%H%M%S')}",
+    "set_time_1205": lambda _val: f"DAT{local_now().replace(hour=12, minute=5, second=0, microsecond=0).strftime('%y%m%d%H%M%S')}",
 }
 
 # ---------------------------------------------------------------------------
-# Protocol parsing
+# Protokoll-Parser (H-Protokoll, ohne CRC)
 # ---------------------------------------------------------------------------
 
 def fields(response: str):
     response = response.strip()
+    if response.startswith("(NAK"):
+        raise ValueError(f"NAK vom Wechselrichter: {response!r}")
     if not response.startswith("("):
-        raise ValueError(f"Unexpected response: {response!r}")
+        raise ValueError(f"Unerwartete Antwort: {response!r}")
     return response[1:].split()
 
-def require_count(command, f, count):
+def require_count(command: str, f, count: int):
     if len(f) < count:
-        raise ValueError(f"{command}: expected at least {count} fields, got {len(f)}: {f}")
+        raise ValueError(f"{command}: mindestens {count} Felder erwartet, erhalten {len(f)}: {f}")
 
-def parse_hop(response):
+def parse_hop(response: str):
     f = fields(response)
     require_count("HOP", f, 9)
     return {
@@ -156,7 +170,7 @@ def parse_hop(response):
         "output_status_code": f[8],
     }
 
-def parse_hgrid(response):
+def parse_hgrid(response: str):
     f = fields(response)
     require_count("HGRID", f, 7)
     return {
@@ -169,7 +183,7 @@ def parse_hgrid(response):
         "grid_active_power": int(f[6]),
     }
 
-def parse_hbat(response):
+def parse_hbat(response: str):
     f = fields(response)
     require_count("HBAT", f, 8)
     return {
@@ -183,19 +197,22 @@ def parse_hbat(response):
         "battery_flags_2": f[7],
     }
 
-def parse_hpv(response):
+def parse_hpv(response: str):
     f = fields(response)
     require_count("HPV", f, 9)
     return {
         "pv_voltage": float(f[0]),
         "pv_current": float(f[1]),
         "pv_power": int(f[2]),
+        "pv_raw_3": f[3],
+        "pv_raw_4": f[4],
         "pv_operating_mode_tentative": int(f[5]),
         "pv_max_voltage": float(f[6]),
+        "pv_raw_7": f[7],
         "pv_max_power": int(f[8]),
     }
 
-def parse_htemp(response):
+def parse_htemp(response: str):
     f = fields(response)
     require_count("HTEMP", f, 8)
     return {
@@ -209,7 +226,7 @@ def parse_htemp(response):
         "temperature_flags": f[7],
     }
 
-def parse_hgen(response):
+def parse_hgen(response: str):
     f = fields(response)
     require_count("HGEN", f, 7)
     return {
@@ -222,7 +239,7 @@ def parse_hgen(response):
         "generation_flags": f[6],
     }
 
-def parse_himsg1(response):
+def parse_himsg1(response: str):
     f = fields(response)
     require_count("HIMSG1", f, 3)
     return {
@@ -231,21 +248,150 @@ def parse_himsg1(response):
         "firmware_variant": f[2],
     }
 
-COMMANDS = {
+def parse_himsg2(response: str):
+    f = fields(response)
+    require_count("HIMSG2", f, 5)
+    attrs = {
+        "f00_power_a_tentative": int(f[0]),
+        "f01_power_b_tentative": int(f[1]),
+        "f02_raw": int(f[2]),
+        "f03_power_c_tentative": int(f[3]),
+        "f04_flags": f[4],
+    }
+    return {
+        "himsg2_raw": " ".join(f),
+        "_attrs_himsg2": attrs,
+    }
+
+def parse_heep1(response: str):
+    f = fields(response)
+    require_count("HEEP1", f, 19)
+    data = {
+        "heep1_raw": " ".join(f),
+        # Bestätigt durch Live-Test (PBFT28.2 -> 028.2):
+        "floating_charging_voltage": float(f[15]),
+        # Stark wahrscheinliche Zuordnung – bitte einmalig gegen Display prüfen:
+        "bulk_charging_voltage": float(f[14]),
+        "heep1_voltage_16": float(f[16]),
+        "_attrs_heep1": {
+            "f00_output_priority_code": int(f[0]),
+            "f01_max_total_charge_a_tentative": int(f[1]),
+            "f02_max_utility_charge_a_tentative": int(f[2]),
+            "f03_packed_config": f[3],
+            "f04_raw": int(f[4]),
+            "f05_charger_priority_code": int(f[5]),
+            "f06_flag": int(f[6]),
+            "f07_flag": int(f[7]),
+            "f08_flag": int(f[8]),
+            "f09_flag": int(f[9]),
+            "f10_raw": int(f[10]),
+            "f11_raw": int(f[11]),
+            "f12_raw": int(f[12]),
+            "f13_raw": int(f[13]),
+            "f14_bulk_voltage_tentative": float(f[14]),
+            "f15_float_voltage_confirmed": float(f[15]),
+            "f16_voltage_raw": float(f[16]),
+            "f17_raw": int(f[17]),
+            "f18_raw": int(f[18]),
+        },
+    }
+
+    if f[0] in OUTPUT_PRIORITY_BY_CODE:
+        data["output_priority"] = OUTPUT_PRIORITY_BY_CODE[f[0]]
+    total_opt = f"{int(f[1])}A"
+    if total_opt in SELECTS["max_total_charge_current"]["options"]:
+        data["max_total_charge_current"] = total_opt
+    util_opt = f"{int(f[2])}A"
+    if util_opt in SELECTS["max_utility_charge_current"]["options"]:
+        data["max_utility_charge_current"] = util_opt
+    if f[5] in CHARGER_PRIORITY_BY_CODE:
+        data["charger_priority"] = CHARGER_PRIORITY_BY_CODE[f[5]]
+
+    return data
+
+def parse_heep2(response: str):
+    f = fields(response)
+    require_count("HEEP2", f, 17)
+    return {
+        "heep2_raw": " ".join(f),
+        "heep2_voltage_01": float(f[1]),
+        "heep2_voltage_03": float(f[3]),
+        "heep2_voltage_04": float(f[4]),
+        "heep2_voltage_05": float(f[5]),
+        "heep2_voltage_07": float(f[7]),
+        "heep2_window_12": f[12],
+        "heep2_window_14": f[14],
+        "heep2_voltage_15": float(f[15]),
+        "_attrs_heep2": {
+            "f00_flag": int(f[0]),
+            "f01_voltage": float(f[1]),
+            "f02_raw": int(f[2]),
+            "f03_voltage": float(f[3]),
+            "f04_voltage": float(f[4]),
+            "f05_voltage": float(f[5]),
+            "f06_flag": int(f[6]),
+            "f07_voltage": float(f[7]),
+            "f08_raw": int(f[8]),
+            "f09_raw": int(f[9]),
+            "f10_raw": int(f[10]),
+            "f11_raw": f[11],
+            "f12_window_1": f[12],
+            "f13_raw": f[13],
+            "f14_window_2": f[14],
+            "f15_voltage": float(f[15]),
+            "f16_raw": f[16],
+        },
+    }
+
+def parse_heep3(response: str):
+    f = fields(response)
+    require_count("HEEP3", f, 13)
+    return {
+        "heep3_raw": " ".join(f),
+        "heep3_voltage_04": float(f[4]),
+        "heep3_rated_power_05": int(f[5]),
+        "_attrs_heep3": {
+            "f00_cal": int(f[0]),
+            "f01_cal": int(f[1]),
+            "f02_cal": int(f[2]),
+            "f03_raw": int(f[3]),
+            "f04_voltage": float(f[4]),
+            "f05_rated_power": int(f[5]),
+            "f06_raw": int(f[6]),
+            "f07_raw": int(f[7]),
+            "f08_raw": int(f[8]),
+            "f09_raw": int(f[9]),
+            "f10_cal": int(f[10]),
+            "f11_raw": f[11],
+            "f12_flags": f[12],
+        },
+    }
+
+TELEMETRY_COMMANDS = {
     "HOP": parse_hop,
     "HGRID": parse_hgrid,
     "HBAT": parse_hbat,
     "HPV": parse_hpv,
     "HTEMP": parse_htemp,
     "HGEN": parse_hgen,
+}
+
+INFO_COMMANDS = {
     "HIMSG1": parse_himsg1,
+    "HIMSG2": parse_himsg2,
+}
+
+SETTINGS_COMMANDS = {
+    "HEEP1": parse_heep1,
+    "HEEP2": parse_heep2,
+    "HEEP3": parse_heep3,
 }
 
 # ---------------------------------------------------------------------------
-# Serial communication & CRC
+# Serielle Kommunikation & PI30-CRC
 # ---------------------------------------------------------------------------
 
-def crc_pi30(command):
+def crc_pi30(command: str) -> bytes:
     crc = 0
     for char in command:
         crc = (crc ^ (ord(char) << 8)) & 0xFFFF
@@ -258,56 +404,65 @@ def crc_pi30(command):
     crc_high = (crc >> 8) & 0xFF
     crc_low = crc & 0xFF
 
-    if crc_high in (0x28, 0x0D, 0x0A): crc_high += 1
-    if crc_low in (0x28, 0x0D, 0x0A): crc_low += 1
+    if crc_high in (0x28, 0x0D, 0x0A):
+        crc_high += 1
+    if crc_low in (0x28, 0x0D, 0x0A):
+        crc_low += 1
 
     return bytes([crc_high, crc_low])
 
-def query(ser, command):
+def query(ser, command: str, use_crc: bool = False, verify_crc: bool = False) -> str:
     ser.reset_input_buffer()
-
-    # Aktualisierte Befehlspräfixe mit CRC-Berechnung inklusive BUHV, BFV und ^S???DAT
-    if command.startswith(("POP", "PCP", "PGR", "MUCH", "MCHG", "PE", "V", "FUL", "PBD", "PBC", "BUHV", "BFV", "CUT", "^S???DAT")):
-        crc_bytes = crc_pi30(command)
-        request = command.encode("ascii") + crc_bytes + b"\r"
+    if use_crc:
+        request = command.encode("ascii") + crc_pi30(command) + b"\r"
     else:
         request = (command + "\r").encode("ascii")
 
     ser.write(request)
     ser.flush()
 
-    response = ser.read_until(b"\r")
-    if not response:
-        raise TimeoutError(f"{command}: no response")
+    raw = ser.read_until(b"\r")
+    if not raw:
+        raise TimeoutError(f"{command}: keine Antwort (Timeout)")
 
-    try:
-        return response.decode("ascii", errors="ignore")
-    except Exception as e:
-        raise ValueError(f"{command}: decode error {e}")
+    payload = raw.rstrip(b"\r")
+    if verify_crc:
+        if len(payload) < 2:
+            raise ValueError(f"{command}: Antwort zu kurz für CRC: {raw!r}")
+        body, recv_crc = payload[:-2], payload[-2:]
+        text = body.decode("ascii", errors="ignore")
+        expected_crc = crc_pi30(text)
+        if recv_crc != expected_crc:
+            raise ValueError(
+                f"{command}: CRC-Fehler (erwartet {expected_crc!r}, erhalten {recv_crc!r}, Text={text!r})"
+            )
+        return text
 
-def poll_inverter(ser):
-    result = {}
+    return payload.decode("ascii", errors="ignore")
+
+def poll_group(ser, commands: dict):
+    values = {}
+    attrs = {}
     raw = {}
     errors = {}
     successful = 0
 
-    for command, parser in COMMANDS.items():
+    for cmd, parser in commands.items():
         try:
-            response = query(ser, command)
-            raw[command] = response.rstrip("\r")
-            values = parser(response)
-            result.update(values)
+            response = query(ser, cmd, use_crc=False, verify_crc=False)
+            raw[cmd] = response
+            parsed = parser(response)
+            for k, v in parsed.items():
+                if k.startswith("_attrs_"):
+                    attrs[k[len("_attrs_"):]] = v
+                else:
+                    values[k] = v
             successful += 1
         except Exception as exc:
-            errors[command] = str(exc)
-
+            errors[cmd] = str(exc)
         time.sleep(0.10)
 
-    result["_raw"] = raw
-    if errors:
-        result["_errors"] = errors
-    result["timestamp"] = datetime.now(timezone.utc).isoformat()
-    return result, successful
+    return values, attrs, raw, errors, successful
 
 # ---------------------------------------------------------------------------
 # MQTT Callbacks
@@ -316,73 +471,124 @@ def poll_inverter(ser):
 def on_connect(client, userdata, flags, rc, properties=None):
     topic = f"{userdata['mqtt_topic']}/set/#"
     client.subscribe(topic)
-    print(f"Subscribed to commands on {topic}")
+    print(f"MQTT verbunden (rc={rc}), abonniert: {topic}", flush=True)
 
 def on_message(client, userdata, msg):
-    payload = msg.payload.decode("utf-8").strip()
+    payload = msg.payload.decode("utf-8", errors="ignore").strip()
     COMMAND_QUEUE.put((msg.topic, payload))
-    print(f"Received command: {msg.topic} -> {payload}")
+    print(f"Empfangener Befehl: {msg.topic} -> {payload}", flush=True)
 
 # ---------------------------------------------------------------------------
-# SENSORS, SELECTS, NUMBERS, TEXTS & BUTTONS
+# Home Assistant Entities
 # ---------------------------------------------------------------------------
 SENSORS = {
-    "output_voltage": {"name": "Output voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
-    "output_frequency": {"name": "Output frequency", "unit": "Hz", "device_class": "frequency", "state_class": "measurement"},
-    "output_apparent_power": {"name": "Output apparent power", "unit": "VA", "device_class": "apparent_power", "state_class": "measurement"},
-    "output_active_power": {"name": "Output active power", "unit": "W", "device_class": "power", "state_class": "measurement"},
-    "output_load": {"name": "Output load", "unit": "%", "state_class": "measurement"},
-    "output_current": {"name": "Output current", "unit": "A", "device_class": "current", "state_class": "measurement"},
-    "dc_bus_voltage": {"name": "DC bus voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
-    "rated_power": {"name": "Rated power", "unit": "VA", "entity_category": "diagnostic"},
+    # Ausgang (HOP)
+    "output_voltage": {"name": "Ausgangsspannung", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
+    "output_frequency": {"name": "Ausgangsfrequenz", "unit": "Hz", "device_class": "frequency", "state_class": "measurement"},
+    "output_apparent_power": {"name": "Ausgang Scheinleistung", "unit": "VA", "device_class": "apparent_power", "state_class": "measurement"},
+    "output_active_power": {"name": "Ausgang Wirkleistung", "unit": "W", "device_class": "power", "state_class": "measurement"},
+    "output_load": {"name": "Ausgangslast", "unit": "%", "state_class": "measurement"},
+    "output_current": {"name": "Ausgangsstrom", "unit": "A", "device_class": "current", "state_class": "measurement"},
+    "dc_bus_voltage": {"name": "DC-Bus-Spannung", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
+    "rated_power": {"name": "Nennleistung", "unit": "VA", "entity_category": "diagnostic"},
+    "output_status_code": {"name": "Ausgang Statuscode", "entity_category": "diagnostic"},
 
-    "grid_voltage": {"name": "Grid voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
-    "grid_frequency": {"name": "Grid frequency", "unit": "Hz", "device_class": "frequency", "state_class": "measurement"},
+    # Netz (HGRID)
+    "grid_voltage": {"name": "Netzspannung", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
+    "grid_frequency": {"name": "Netzfrequenz", "unit": "Hz", "device_class": "frequency", "state_class": "measurement"},
     "grid_active_power": {"name": "Netzleistung (Bezug/Einspeisung)", "unit": "W", "device_class": "power", "state_class": "measurement"},
+    "grid_high_voltage_limit": {"name": "Netz Spannungslimit hoch", "unit": "V", "entity_category": "diagnostic"},
+    "grid_low_voltage_limit": {"name": "Netz Spannungslimit niedrig", "unit": "V", "entity_category": "diagnostic"},
+    "grid_high_frequency_limit": {"name": "Netz Frequenzlimit hoch", "unit": "Hz", "entity_category": "diagnostic"},
+    "grid_low_frequency_limit": {"name": "Netz Frequenzlimit niedrig", "unit": "Hz", "entity_category": "diagnostic"},
 
-    "battery_voltage": {"name": "Battery voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
-    "battery_capacity": {"name": "Battery capacity", "unit": "%", "device_class": "battery", "state_class": "measurement"},
+    # Batterie (HBAT)
+    "battery_voltage": {"name": "Batteriespannung", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
+    "battery_capacity": {"name": "Batteriekapazität", "unit": "%", "device_class": "battery", "state_class": "measurement"},
+    "battery_series_count": {"name": "Batterie Serienanzahl", "entity_category": "diagnostic"},
+    "battery_charging_current_tentative": {"name": "Batterie Ladestrom (vorläufig)", "unit": "A", "device_class": "current", "state_class": "measurement", "entity_category": "diagnostic"},
+    "battery_discharging_current_tentative": {"name": "Batterie Entladestrom (vorläufig)", "unit": "A", "device_class": "current", "state_class": "measurement", "entity_category": "diagnostic"},
+    "battery_dc_bus_voltage": {"name": "Batterie DC-Bus-Spannung", "unit": "V", "device_class": "voltage", "state_class": "measurement", "entity_category": "diagnostic"},
+    "battery_flags_1": {"name": "Batterie Flags 1", "entity_category": "diagnostic"},
+    "battery_flags_2": {"name": "Batterie Flags 2", "entity_category": "diagnostic"},
 
-    "pv_voltage": {"name": "PV voltage", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
-    "pv_current": {"name": "PV current", "unit": "A", "device_class": "current", "state_class": "measurement"},
-    "pv_power": {"name": "PV power", "unit": "W", "device_class": "power", "state_class": "measurement"},
+    # PV (HPV)
+    "pv_voltage": {"name": "PV-Spannung", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
+    "pv_current": {"name": "PV-Strom", "unit": "A", "device_class": "current", "state_class": "measurement"},
+    "pv_power": {"name": "PV-Leistung", "unit": "W", "device_class": "power", "state_class": "measurement"},
+    "pv_operating_mode_tentative": {"name": "PV Betriebsmodus (vorläufig)", "entity_category": "diagnostic"},
+    "pv_max_voltage": {"name": "PV Max-Spannung", "unit": "V", "entity_category": "diagnostic"},
+    "pv_max_power": {"name": "PV Max-Leistung", "unit": "W", "entity_category": "diagnostic"},
+    "pv_raw_3": {"name": "PV Rohfeld 3", "entity_category": "diagnostic"},
+    "pv_raw_4": {"name": "PV Rohfeld 4", "entity_category": "diagnostic"},
+    "pv_raw_7": {"name": "PV Rohfeld 7", "entity_category": "diagnostic"},
 
-    "pv_temperature": {"name": "PV temperature", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
-    "inverter_temperature": {"name": "Inverter temperature", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
-    "boost_temperature": {"name": "Boost temperature", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
+    # Temperaturen & Lüfter (HTEMP)
+    "pv_temperature": {"name": "PV-Temperatur", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
+    "inverter_temperature": {"name": "Wechselrichter-Temperatur", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
+    "boost_temperature": {"name": "Boost-Temperatur", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
+    "secondary_temperature_tentative": {"name": "Sekundärtemperatur (vorläufig)", "unit": "°C", "device_class": "temperature", "state_class": "measurement", "entity_category": "diagnostic"},
+    "fan_state_tentative": {"name": "Lüfterstatus (vorläufig)", "entity_category": "diagnostic"},
+    "fan_1_speed_raw": {"name": "Lüfter 1 Rohwert", "entity_category": "diagnostic"},
+    "fan_2_speed_raw": {"name": "Lüfter 2 Rohwert", "entity_category": "diagnostic"},
+    "temperature_flags": {"name": "Temperatur-Flags", "entity_category": "diagnostic"},
 
-    "pv_energy_today": {"name": "PV energy today", "unit": "kWh", "device_class": "energy", "state_class": "total"},
-    "pv_energy_total": {"name": "PV energy total", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
-
+    # Ertrag & Zeit (HGEN)
+    "pv_energy_today": {"name": "PV-Energie heute", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
+    "pv_energy_month": {"name": "PV-Energie Monat", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
+    "pv_energy_year": {"name": "PV-Energie Jahr", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
+    "pv_energy_total": {"name": "PV-Energie gesamt", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
     "inverter_date": {"name": "Wechselrichter Datum", "icon": "mdi:calendar", "entity_category": "diagnostic"},
     "inverter_time": {"name": "Wechselrichter Uhrzeit", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
+    "generation_flags": {"name": "Ertrags-Flags", "entity_category": "diagnostic"},
 
-    "output_status_code": {"name": "Output status code", "entity_category": "diagnostic"},
-    "software_version": {"name": "Software version", "entity_category": "diagnostic"},
+    # Firmware & Geräteinfo (HIMSG1 / HIMSG2)
+    "software_version": {"name": "Software-Version", "entity_category": "diagnostic"},
+    "software_date": {"name": "Software-Datum", "entity_category": "diagnostic"},
+    "firmware_variant": {"name": "Firmware-Variante", "entity_category": "diagnostic"},
+    "himsg2_raw": {"name": "HIMSG2 Rohdaten", "entity_category": "diagnostic", "attributes_topic": "himsg2"},
+
+    # EEPROM-Konfigurationsblöcke (mit allen Einzelfeldern als HA-Attribute)
+    "heep1_raw": {"name": "HEEP1 Konfiguration", "entity_category": "diagnostic", "attributes_topic": "heep1"},
+    "heep2_raw": {"name": "HEEP2 Konfiguration", "entity_category": "diagnostic", "attributes_topic": "heep2"},
+    "heep3_raw": {"name": "HEEP3 Konfiguration", "entity_category": "diagnostic", "attributes_topic": "heep3"},
+
+    # Noch nicht fest zugeordnete Spannungs-/Zeitwerte aus HEEP1–HEEP3
+    "heep1_voltage_16": {"name": "HEEP1 Feld 16 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic"},
+    "heep2_voltage_01": {"name": "HEEP2 Feld 01 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic"},
+    "heep2_voltage_03": {"name": "HEEP2 Feld 03 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic"},
+    "heep2_voltage_04": {"name": "HEEP2 Feld 04 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic"},
+    "heep2_voltage_05": {"name": "HEEP2 Feld 05 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic"},
+    "heep2_voltage_07": {"name": "HEEP2 Feld 07 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic"},
+    "heep2_voltage_15": {"name": "HEEP2 Feld 15 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic"},
+    "heep2_window_12": {"name": "HEEP2 Feld 12 Zeitfenster", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
+    "heep2_window_14": {"name": "HEEP2 Feld 14 Zeitfenster", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
+    "heep3_voltage_04": {"name": "HEEP3 Feld 04 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic"},
+    "heep3_rated_power_05": {"name": "HEEP3 Feld 05 Leistung", "unit": "W", "entity_category": "diagnostic"},
+
+    # Rückmeldung für gesendete Steuerbefehle
+    "last_command_status": {"name": "Letzter Steuerbefehl Status", "icon": "mdi:message-check-outline", "entity_category": "diagnostic"},
 }
 
 SELECTS = {
     "output_priority": {"name": "Menü 01: Ausgangspriorität", "options": ["SUB", "SBU", "SUF", "PEC"], "icon": "mdi:power-flow"},
-    "charger_priority": {"name": "Menü 16: Ladequelle", "options": ["CSO", "SNU", "0S0", "Sot"], "icon": "mdi:battery-charging"},
-    "ac_input_range": {"name": "Menü 03: AC Eingang", "options": ["Appliance (APL)", "UPS"], "icon": "mdi:current-ac"},
+    "max_total_charge_current": {"name": "Menü 02: Gesamt-Ladestrom", "options": ["10A", "20A", "30A", "40A", "50A"], "icon": "mdi:battery-charging-high"},
+    "ac_input_range": {"name": "Menü 03: AC Eingang (ungetestet)", "options": ["Appliance (APL)", "UPS"], "icon": "mdi:current-ac"},
     "max_utility_charge_current": {"name": "Menü 11: Netz-Ladestrom", "options": ["2A", "10A", "20A", "30A"], "icon": "mdi:current-dc"},
-    "max_total_charge_current": {"name": "Menü 02: Gesamt-Ladestrom", "options": ["10A", "20A", "30A", "40A", "50A", "60A"], "icon": "mdi:battery-charging-high"},
-    "eco_mode": {"name": "Menü 08: ECO Modus", "options": ["Enable", "Disable"], "icon": "mdi:leaf"},
+    "charger_priority": {"name": "Menü 16: Ladequelle", "options": ["CSO", "SNU", "0S0", "Sot"], "icon": "mdi:battery-charging"},
 }
 
 NUMBERS = {
-    "back_to_grid_voltage": {"name": "Menü 12: SBU Rückkehr zum Netz", "min": 22.0, "max": 25.5, "step": 0.5, "unit": "V", "icon": "mdi:flash-alert"},
-    "back_to_battery_voltage": {"name": "Menü 13: SBU Rückkehr zur Batterie", "min": 24.0, "max": 29.0, "step": 0.5, "unit": "V", "icon": "mdi:battery-arrow-up"},
-    "battery_reboot_voltage": {"name": "Menü 17: Batterie Neustart-Spannung", "min": 20.0, "max": 27.0, "step": 0.1, "unit": "V", "icon": "mdi:restart"},
-    "battery_low_voltage": {"name": "Menü 24: Batterie Low Voltage Alarm", "min": 20.0, "max": 27.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-alert"},
+    "back_to_grid_voltage": {"name": "Menü 12: SBU Rückkehr zum Netz (ungetestet)", "min": 22.0, "max": 25.5, "step": 0.5, "unit": "V", "icon": "mdi:flash-alert"},
+    "back_to_battery_voltage": {"name": "Menü 13: SBU Rückkehr zur Batterie (ungetestet)", "min": 24.0, "max": 29.0, "step": 0.5, "unit": "V", "icon": "mdi:battery-arrow-up"},
     "bulk_charging_voltage": {"name": "Menü 26: Bulk Ladespannung (CV)", "min": 24.0, "max": 30.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-charging-100"},
     "floating_charging_voltage": {"name": "Menü 27: Floating Ladespannung", "min": 24.0, "max": 30.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-charging-outline"},
-    "low_dc_cutoff_voltage": {"name": "Menü 29: Low DC Abschaltspannung", "min": 20.0, "max": 26.0, "step": 0.1, "unit": "V", "icon": "mdi:power-plug-off"},
+    "low_dc_cutoff_voltage": {"name": "Menü 29: Low DC Abschaltspannung (ungetestet)", "min": 20.0, "max": 26.0, "step": 0.1, "unit": "V", "icon": "mdi:power-plug-off"},
 }
 
 TEXTS = {
     "set_time": {
-        "name": "Uhrzeit setzen (z. B. 12:05 oder 21.12.2026 12:05)",
+        "name": "Uhrzeit setzen (DAT, ungetestet)",
         "icon": "mdi:clock-edit-outline",
         "mode": "text",
     },
@@ -390,12 +596,16 @@ TEXTS = {
 
 BUTTONS = {
     "set_time_1205": {
-        "name": "AC-Fenster 12:05 setzen",
+        "name": "AC-Fenster 12:05 setzen (ungetestet)",
         "icon": "mdi:power-plug",
     },
     "sync_time_now": {
-        "name": "Uhr auf Echtzeit synchronisieren",
+        "name": "Uhr auf Echtzeit synchronisieren (ungetestet)",
         "icon": "mdi:clock-check-outline",
+    },
+    "refresh_settings": {
+        "name": "Einstellungen (HEEP1–3) jetzt neu lesen",
+        "icon": "mdi:refresh",
     },
 }
 
@@ -417,7 +627,6 @@ def create_mqtt_client(args):
     client.will_set(availability_topic, payload="offline", qos=1, retain=True)
     client.connect(args.mqtt_host, args.mqtt_port, keepalive=60)
     client.loop_start()
-    client.publish(availability_topic, "online", qos=1, retain=True)
     return client
 
 def publish_discovery(client, args):
@@ -431,18 +640,25 @@ def publish_discovery(client, args):
         "model": "Hybrid Inverter SMT-III",
     }
 
+    for domain, key in DEPRECATED_ENTITIES:
+        client.publish(f"{args.discovery_prefix}/{domain}/{args.device_id}/{key}/config", "", qos=1, retain=True)
+
     for key, sensor in SENSORS.items():
         config = {
             "name": sensor["name"],
             "unique_id": f"{args.device_id}_{key}",
             "state_topic": state_topic,
-            "value_template": "{{ value_json." + key + " }}",
+            "value_template": f"{{{{ value_json.get('{key}') }}}}",
             "availability_topic": availability_topic,
             "device": device,
         }
-        for attr in ["unit_of_measurement", "device_class", "state_class", "entity_category", "icon"]:
-            if attr.replace("_of_measurement", "") in sensor:
-                config[attr] = sensor[attr.replace("_of_measurement", "")]
+        if "unit" in sensor:
+            config["unit_of_measurement"] = sensor["unit"]
+        for attr in ("device_class", "state_class", "entity_category", "icon"):
+            if attr in sensor:
+                config[attr] = sensor[attr]
+        if "attributes_topic" in sensor:
+            config["json_attributes_topic"] = f"{args.mqtt_topic}/{sensor['attributes_topic']}"
 
         client.publish(f"{args.discovery_prefix}/sensor/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
 
@@ -452,7 +668,7 @@ def publish_discovery(client, args):
             "unique_id": f"{args.device_id}_{key}",
             "state_topic": state_topic,
             "command_topic": f"{args.mqtt_topic}/set/{key}",
-            "value_template": "{{ value_json." + key + " }}",
+            "value_template": f"{{{{ value_json.get('{key}') }}}}",
             "options": select["options"],
             "icon": select["icon"],
             "availability_topic": availability_topic,
@@ -466,7 +682,7 @@ def publish_discovery(client, args):
             "unique_id": f"{args.device_id}_{key}",
             "state_topic": state_topic,
             "command_topic": f"{args.mqtt_topic}/set/{key}",
-            "value_template": "{{ value_json." + key + " }}",
+            "value_template": f"{{{{ value_json.get('{key}') }}}}",
             "min": num["min"],
             "max": num["max"],
             "step": num["step"],
@@ -484,7 +700,7 @@ def publish_discovery(client, args):
             "unique_id": f"{args.device_id}_{key}",
             "state_topic": state_topic,
             "command_topic": f"{args.mqtt_topic}/set/{key}",
-            "value_template": "{{ value_json." + key + " }}",
+            "value_template": f"{{{{ value_json.get('{key}') }}}}",
             "mode": txt["mode"],
             "icon": txt["icon"],
             "availability_topic": availability_topic,
@@ -503,13 +719,23 @@ def publish_discovery(client, args):
         }
         client.publish(f"{args.discovery_prefix}/button/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
 
+def publish_state(client, args, state: dict, attrs: dict | None = None):
+    if not client:
+        return
+    client.publish(f"{args.mqtt_topic}/state", json.dumps(state), qos=1, retain=True)
+    if attrs:
+        for attr_name, attr_data in attrs.items():
+            client.publish(f"{args.mqtt_topic}/{attr_name}", json.dumps(attr_data), qos=1, retain=True)
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="Read/Write EASUN SMT-III inverter over RS232")
+    parser = argparse.ArgumentParser(description="Read/Write EASUN SMT-III (FW 0020.04) over RS232")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stdout", action="store_true", help="Print readings to stdout")
     mode.add_argument("--mqtt", action="store_true", help="Publish readings via MQTT")
-    parser.add_argument("--port", default="/dev/ttyUSB0", help="Serial port")
-    parser.add_argument("--interval", type=float, default=10.0, help="Polling interval")
+    parser.add_argument("--port", default=DEFAULT_PORT, help="Serial port (default: FTDI by-id)")
+    parser.add_argument("--interval", type=float, default=10.0, help="Live telemetry polling interval (s)")
+    parser.add_argument("--settings-interval", type=float, default=60.0, help="HEEP1-3 polling interval (s)")
+    parser.add_argument("--info-interval", type=float, default=3600.0, help="HIMSG1/2 polling interval (s)")
     parser.add_argument("--once", action="store_true", help="Read once and exit")
     parser.add_argument("--mqtt-host")
     parser.add_argument("--mqtt-port", type=int, default=1883)
@@ -528,94 +754,177 @@ def main():
         publish_discovery(mqtt_client, args)
 
     state = {
-        "output_priority": "SUB",
-        "charger_priority": "SNU",
-        "ac_input_range": "Appliance (APL)",
-        "max_utility_charge_current": "20A",
-        "max_total_charge_current": "50A",
-        "eco_mode": "Disable",
         "set_time": "",
-        "back_to_grid_voltage": 23.0,
-        "back_to_battery_voltage": 27.0,
-        "battery_reboot_voltage": 23.5,
-        "battery_low_voltage": 21.0,
-        "bulk_charging_voltage": 28.8,    # Empfohlener Startwert gemäß Anleitung
-        "floating_charging_voltage": 27.2, # Empfohlener Startwert gemäß Anleitung
-        "low_dc_cutoff_voltage": 21.0,
+        "last_command_status": "Bereit",
     }
+    cached_attrs = {}
+    last_info_poll = 0.0
+    last_settings_poll = 0.0
 
     try:
-        with serial.Serial(args.port, baudrate=2400, bytesize=8, parity=serial.PARITY_NONE, stopbits=1, timeout=2) as ser:
-            time.sleep(0.2)
-            ser.reset_input_buffer()
+        while True:
+            try:
+                with serial.Serial(
+                    args.port,
+                    baudrate=2400,
+                    bytesize=8,
+                    parity=serial.PARITY_NONE,
+                    stopbits=1,
+                    timeout=2,
+                ) as ser:
+                    time.sleep(0.2)
+                    ser.reset_input_buffer()
+                    force_info_poll = True
+                    force_settings_poll = True
 
-            while True:
-                while not COMMAND_QUEUE.empty():
-                    topic, payload = COMMAND_QUEUE.get()
-                    command_key = topic.split("/")[-1]
+                    while True:
+                        # 1. Warteschlange deduplizieren (letzter Wert je Parameter gewinnt)
+                        pending = {}
+                        while not COMMAND_QUEUE.empty():
+                            topic, payload = COMMAND_QUEUE.get()
+                            pending[topic.split("/")[-1]] = payload
 
-                    rs232_cmd = None
-                    if command_key in COMMAND_MAP:
-                        mapping = COMMAND_MAP[command_key]
-                        if callable(mapping):
-                            try:
-                                rs232_cmd = mapping(payload)
-                            except Exception as ex:
-                                print(f"Fehler beim Generieren des Befehls für {command_key}: {ex}")
-                        elif payload in mapping:
-                            rs232_cmd = mapping[payload]
+                        if pending:
+                            for command_key, payload in pending.items():
+                                if command_key == "refresh_settings":
+                                    force_info_poll = True
+                                    force_settings_poll = True
+                                    state["last_command_status"] = "Aktualisierung angefordert"
+                                    continue
 
-                    if rs232_cmd:
-                        try:
-                            print(f"Sende Befehl an Inverter: {rs232_cmd}")
-                            response = query(ser, rs232_cmd)
-                            print(f"Antwort: {response}")
-                            if "ACK" in response or response.strip().startswith("^1"):
-                                if command_key in NUMBERS:
-                                    state[command_key] = float(payload)
-                                elif command_key in ("set_time", "sync_time_now", "set_time_1205"):
-                                    ts_raw = rs232_cmd[len("^S???DAT"):]
-                                    state["set_time"] = datetime.strptime(ts_raw, "%y%m%d%H%M%S").strftime("%d.%m.%Y %H:%M:%S")
-                                else:
-                                    state[command_key] = payload
-                        except Exception as e:
-                            print(f"Fehler beim Senden von {rs232_cmd}: {e}")
-                    else:
-                        print(f"Unbekannter Befehl: {command_key} -> {payload}")
+                                rs232_cmd = None
+                                if command_key in COMMAND_MAP:
+                                    mapping = COMMAND_MAP[command_key]
+                                    if callable(mapping):
+                                        try:
+                                            rs232_cmd = mapping(payload)
+                                        except Exception as ex:
+                                            msg = f"FEHLER ({command_key}): {ex}"
+                                            print(msg, flush=True)
+                                            state["last_command_status"] = msg[:250]
+                                            continue
+                                    elif payload in mapping:
+                                        rs232_cmd = mapping[payload]
 
-                    time.sleep(0.5)
+                                if not rs232_cmd:
+                                    msg = f"UNBEKANNT: {command_key} -> {payload}"
+                                    print(msg, flush=True)
+                                    state["last_command_status"] = msg[:250]
+                                    continue
 
-                data, successful = poll_inverter(ser)
-                for key, value in data.items():
-                    if key not in ("_raw", "_errors"):
-                        state[key] = value
+                                if command_key == "floating_charging_voltage":
+                                    bulk = state.get("bulk_charging_voltage")
+                                    if isinstance(bulk, (int, float)) and parse_float(payload) > bulk:
+                                        print(
+                                            f"Hinweis: Float ({payload} V) größer als aktueller Bulk ({bulk} V) – Firmware lehnt das meist mit NAK ab.",
+                                            flush=True,
+                                        )
 
-                # Textfeld nach dem ersten Poll einmalig mit der aktuellen Wechselrichter-Zeit vorbelegen
-                if not state["set_time"] and data.get("inverter_date") and data.get("inverter_time"):
-                    formatted = format_hgen_datetime(data["inverter_date"], data["inverter_time"])
-                    if formatted:
-                        state["set_time"] = formatted
+                                try:
+                                    print(f"Sende Befehl: {rs232_cmd}", flush=True)
+                                    resp = query(ser, rs232_cmd, use_crc=True, verify_crc=True)
+                                    print(f"Antwort: {resp!r}", flush=True)
 
-                state["_raw"] = data.get("_raw", {})
-                if "_errors" in data:
-                    state["_errors"] = data["_errors"]
-                else:
-                    state.pop("_errors", None)
+                                    if resp.startswith("(ACK"):
+                                        if command_key in ("set_time", "sync_time_now", "set_time_1205"):
+                                            ts_raw = rs232_cmd[len("DAT"):]
+                                            state["set_time"] = datetime.strptime(ts_raw, "%y%m%d%H%M%S").strftime("%d.%m.%Y %H:%M:%S")
+                                        elif command_key in NUMBERS:
+                                            state[command_key] = parse_float(payload)
+                                        else:
+                                            state[command_key] = payload
+                                        state["last_command_status"] = f"ACK: {rs232_cmd}"[:250]
+                                        force_settings_poll = True
+                                    else:
+                                        state["last_command_status"] = f"ABGELEHNT: {rs232_cmd} -> {resp}"[:250]
+                                except Exception as ex:
+                                    msg = f"FEHLER: {rs232_cmd} -> {ex}"
+                                    print(msg, flush=True)
+                                    state["last_command_status"] = msg[:250]
 
-                if args.stdout:
-                    print(json.dumps(data, indent=2), flush=True)
+                                time.sleep(0.3)
 
+                            if force_settings_poll:
+                                time.sleep(0.4)
+                                vals, attrs, _, errs, ok = poll_group(ser, SETTINGS_COMMANDS)
+                                if ok:
+                                    state.update(vals)
+                                    cached_attrs.update(attrs)
+                                    last_settings_poll = time.monotonic()
+                                    force_settings_poll = False
+                                if errs:
+                                    print(f"HEEP-Lesefehler nach Befehl: {errs}", flush=True)
+
+                            # Sofort senden: bestätigt Änderungen oder setzt NAK-Slider direkt zurück
+                            publish_state(mqtt_client, args, state, cached_attrs)
+
+                        # 2. Geräteinformationen (HIMSG1 / HIMSG2)
+                        now_mono = time.monotonic()
+                        all_raw = {}
+                        all_errors = {}
+                        if force_info_poll or (now_mono - last_info_poll >= args.info_interval):
+                            vals, attrs, raw, errs, ok = poll_group(ser, INFO_COMMANDS)
+                            all_raw.update(raw)
+                            all_errors.update(errs)
+                            if ok:
+                                state.update(vals)
+                                cached_attrs.update(attrs)
+                                last_info_poll = now_mono
+                                force_info_poll = False
+
+                        # 3. Einstellungen (HEEP1 / HEEP2 / HEEP3)
+                        if force_settings_poll or (now_mono - last_settings_poll >= args.settings_interval):
+                            vals, attrs, raw, errs, ok = poll_group(ser, SETTINGS_COMMANDS)
+                            all_raw.update(raw)
+                            all_errors.update(errs)
+                            if ok:
+                                state.update(vals)
+                                cached_attrs.update(attrs)
+                                last_settings_poll = now_mono
+                                force_settings_poll = False
+
+                        # 4. Live-Telemetrie (HOP – HGEN)
+                        t_vals, _, t_raw, t_errs, t_ok = poll_group(ser, TELEMETRY_COMMANDS)
+                        all_raw.update(t_raw)
+                        all_errors.update(t_errs)
+                        if t_ok:
+                            state.update(t_vals)
+                            state["timestamp"] = datetime.now(timezone.utc).isoformat()
+                            if not state["set_time"] and t_vals.get("inverter_date") and t_vals.get("inverter_time"):
+                                formatted = format_hgen_datetime(t_vals["inverter_date"], t_vals["inverter_time"])
+                                if formatted:
+                                    state["set_time"] = formatted
+
+                        if args.stdout:
+                            out = dict(state)
+                            out["_attrs"] = cached_attrs
+                            out["_raw"] = all_raw
+                            if all_errors:
+                                out["_errors"] = all_errors
+                            print(json.dumps(out, indent=2), flush=True)
+
+                        if mqtt_client:
+                            if t_ok:
+                                mqtt_client.publish(f"{args.mqtt_topic}/availability", "online", qos=1, retain=True)
+                                publish_state(mqtt_client, args, state, cached_attrs)
+                            else:
+                                mqtt_client.publish(f"{args.mqtt_topic}/availability", "offline", qos=1, retain=True)
+
+                        if args.once:
+                            return
+
+                        # Wartezeit in kleinen Schritten, damit MQTT-Befehle sofort reagieren
+                        deadline = time.monotonic() + args.interval
+                        while time.monotonic() < deadline and COMMAND_QUEUE.empty():
+                            time.sleep(0.1)
+
+            except serial.SerialException as ex:
+                print(f"Serieller Fehler ({args.port}): {ex} – erneuter Versuch in 5 s", flush=True)
                 if mqtt_client:
-                    if successful:
-                        mqtt_client.publish(f"{args.mqtt_topic}/availability", "online", qos=1, retain=True)
-                        mqtt_client.publish(f"{args.mqtt_topic}/state", json.dumps(state), qos=1, retain=True)
-                    else:
-                        mqtt_client.publish(f"{args.mqtt_topic}/availability", "offline", qos=1, retain=True)
-
+                    mqtt_client.publish(f"{args.mqtt_topic}/availability", "offline", qos=1, retain=True)
                 if args.once:
-                    break
-
-                time.sleep(args.interval)
+                    raise
+                time.sleep(5.0)
 
     except KeyboardInterrupt:
         pass
