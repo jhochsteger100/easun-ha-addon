@@ -46,12 +46,25 @@ def parse_float(val) -> float:
 def fmt_voltage(prefix: str, val) -> str:
     return f"{prefix}{parse_float(val):04.1f}"
 
+def format_hgen_time(time_str: str) -> str:
+    s = time_str.strip()
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%H:%M")
+        except ValueError:
+            continue
+    return s
+
 def format_hgen_datetime(date_str: str, time_str: str):
-    try:
-        dt = datetime.strptime(f"{date_str.strip()} {time_str.strip()}", "%y%m%d %H:%M")
-        return dt.strftime("%d.%m.%Y %H:%M")
-    except ValueError:
-        return None
+    d = date_str.strip()
+    t = time_str.strip()
+    for fmt in ("%y%m%d %H:%M:%S", "%y%m%d %H:%M"):
+        try:
+            dt = datetime.strptime(f"{d} {t}", fmt)
+            return dt.strftime("%d.%m.%Y %H:%M")
+        except ValueError:
+            continue
+    return None
 
 def build_set_time_cmd(val: str) -> str:
     s = val.strip()
@@ -94,33 +107,33 @@ def build_set_time_cmd(val: str) -> str:
                 f"Ungültiges Zeitformat: {val!r} (z. B. '12:05', '28.12.2026 12:05', 'jetzt')"
             )
 
-    return f"DAT{dt.strftime('%y%m%d%H%M%S')}"
+    return f"^S???DAT{dt.strftime('%y%m%d%H%M%S')}"
 
 # ---------------------------------------------------------------------------
 # Steuerbefehle (PI30 mit CRC)
 # ---------------------------------------------------------------------------
 COMMAND_MAP = {
     "output_priority": {
-        "SUB": "POP00",  # ACK bestätigt
+        "SUB": "POP00",
         "SBU": "POP01",
-        "SUF": "POP02",  # ACK + HEEP1[0] bestätigt
+        "SUF": "POP02",
         "PEC": "POP03",
     },
     "ac_input_range": {
-        "Appliance (APL)": "PGR00",  # ACK + HEEP1[3][0] bestätigt
-        "UPS": "PGR01",              # ACK + HEEP1[3][0] bestätigt
+        "Appliance (APL)": "PGR00",
+        "UPS": "PGR01",
     },
     "charger_priority": {
-        "CSO": "PCP00",  # ACK + HEEP1[4][-1] bestätigt
-        "SNU": "PCP01",  # ACK + HEEP1[4][-1] bestätigt
-        "0S0": "PCP02",  # ACK + HEEP1[4][-1] bestätigt
+        "CSO": "PCP00",
+        "SNU": "PCP01",
+        "0S0": "PCP02",
         "Sot": "PCP03",
     },
     "max_utility_charge_current": {
         "2A": "MUCHGC002",
         "10A": "MUCHGC010",
         "20A": "MUCHGC020",
-        "30A": "MUCHGC030",  # ACK bestätigt
+        "30A": "MUCHGC030",
     },
     # 60A bewusst ausgelassen (EA-24V-100Ah Datenblatt-Limit: 50A)
     "max_total_charge_current": {
@@ -128,18 +141,16 @@ COMMAND_MAP = {
         "20A": "MNCHGC020",
         "30A": "MNCHGC030",
         "40A": "MNCHGC040",
-        "50A": "MNCHGC050",  # ACK bestätigt (3-stellig, ohne Geräte-Index 0)
+        "50A": "MNCHGC050",
     },
-    "back_to_grid_voltage": lambda val: fmt_voltage("PBCV", val),       # ACK + HEEP2[4] bestätigt
-    "back_to_battery_voltage": lambda val: fmt_voltage("PBDV", val),    # ACK + HEEP2[5] bestätigt
-    "bulk_charging_voltage": lambda val: fmt_voltage("PCVV", val),      # ACK bestätigt
-    "floating_charging_voltage": lambda val: fmt_voltage("PBFT", val),  # ACK + HEEP1[15] bestätigt
-    "low_dc_cutoff_voltage": lambda val: fmt_voltage("PSDV", val),      # ACK + HEEP1[16] bestätigt
-
-    # DAT-Zeitbefehle (noch ungetestet – NAK wird sauber abgefangen)
+    "back_to_grid_voltage": lambda val: fmt_voltage("PBCV", val),
+    "back_to_battery_voltage": lambda val: fmt_voltage("PBDV", val),
+    "bulk_charging_voltage": lambda val: fmt_voltage("PCVV", val),
+    "floating_charging_voltage": lambda val: fmt_voltage("PBFT", val),
+    "low_dc_cutoff_voltage": lambda val: fmt_voltage("PSDV", val),
     "set_time": build_set_time_cmd,
-    "sync_time_now": lambda _val: f"DAT{local_now().strftime('%y%m%d%H%M%S')}",
-    "set_time_1205": lambda _val: f"DAT{local_now().replace(hour=12, minute=5, second=0, microsecond=0).strftime('%y%m%d%H%M%S')}",
+    "sync_time_now": lambda _val: f"^S???DAT{local_now().strftime('%y%m%d%H%M%S')}",
+    "set_time_1205": lambda _val: f"^S???DAT{local_now().replace(hour=12, minute=5, second=0, microsecond=0).strftime('%y%m%d%H%M%S')}",
 }
 
 # ---------------------------------------------------------------------------
@@ -176,6 +187,7 @@ def parse_hop(response: str):
 def parse_hgrid(response: str):
     f = fields(response)
     require_count("HGRID", f, 7)
+    grid_power = int(f[6])
     return {
         "grid_voltage": float(f[0]),
         "grid_frequency": float(f[1]),
@@ -183,7 +195,9 @@ def parse_hgrid(response: str):
         "grid_low_voltage_limit": int(f[3]),
         "grid_high_frequency_limit": int(f[4]),
         "grid_low_frequency_limit": int(f[5]),
-        "grid_active_power": int(f[6]),
+        "grid_active_power": grid_power,
+        "grid_import_power": grid_power if grid_power > 0 else 0,
+        "grid_export_power": abs(grid_power) if grid_power < 0 else 0,
     }
 
 def parse_hbat(response: str):
@@ -234,7 +248,7 @@ def parse_hgen(response: str):
     require_count("HGEN", f, 7)
     return {
         "inverter_date": f[0],
-        "inverter_time": f[1],
+        "inverter_time": format_hgen_time(f[1]),
         "pv_energy_today": float(f[2]),
         "pv_energy_month": float(f[3]),
         "pv_energy_year": float(f[4]),
@@ -273,10 +287,8 @@ def parse_heep1(response: str):
 
     data = {
         "heep1_raw": " ".join(f),
-        # Bestätigte Zuordnungen:
-        "floating_charging_voltage": float(f[15]),  # PBFT -> HEEP1[15]
-        "low_dc_cutoff_voltage": float(f[16]),      # PSDV -> HEEP1[16]
-        # Stark wahrscheinliche Zuordnung (Bulk noch ohne Gegentest auf 28,7 V):
+        "floating_charging_voltage": float(f[15]),
+        "low_dc_cutoff_voltage": float(f[16]),
         "bulk_charging_voltage": float(f[14]),
         "_attrs_heep1": {
             "f00_output_priority_confirmed": int(f[0]),
@@ -323,10 +335,8 @@ def parse_heep2(response: str):
     require_count("HEEP2", f, 17)
     return {
         "heep2_raw": " ".join(f),
-        # Bestätigte Zuordnungen:
-        "back_to_grid_voltage": float(f[4]),     # PBCV -> HEEP2[4]
-        "back_to_battery_voltage": float(f[5]),  # PBDV -> HEEP2[5]
-        # Weiterhin als Diagnose geführte Felder:
+        "back_to_grid_voltage": float(f[4]),
+        "back_to_battery_voltage": float(f[5]),
         "heep2_voltage_01": float(f[1]),
         "heep2_voltage_03": float(f[3]),
         "heep2_voltage_07": float(f[7]),
@@ -490,7 +500,7 @@ def on_message(client, userdata, msg):
     print(f"Empfangener Befehl: {msg.topic} -> {payload}", flush=True)
 
 # ---------------------------------------------------------------------------
-# Home Assistant Entities
+# Home Assistant Entities (verständliche Namen)
 # ---------------------------------------------------------------------------
 SENSORS = {
     # Ausgang (HOP)
@@ -508,6 +518,8 @@ SENSORS = {
     "grid_voltage": {"name": "Netzspannung", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
     "grid_frequency": {"name": "Netzfrequenz", "unit": "Hz", "device_class": "frequency", "state_class": "measurement"},
     "grid_active_power": {"name": "Netzleistung (Bezug/Einspeisung)", "unit": "W", "device_class": "power", "state_class": "measurement"},
+    "grid_import_power": {"name": "Netzbezug Leistung", "unit": "W", "device_class": "power", "state_class": "measurement", "icon": "mdi:transmission-tower-import"},
+    "grid_export_power": {"name": "Netzeinspeisung Leistung", "unit": "W", "device_class": "power", "state_class": "measurement", "icon": "mdi:transmission-tower-export"},
     "grid_high_voltage_limit": {"name": "Netz Spannungslimit hoch", "unit": "V", "entity_category": "diagnostic"},
     "grid_low_voltage_limit": {"name": "Netz Spannungslimit niedrig", "unit": "V", "entity_category": "diagnostic"},
     "grid_high_frequency_limit": {"name": "Netz Frequenzlimit hoch", "unit": "Hz", "entity_category": "diagnostic"},
@@ -517,32 +529,32 @@ SENSORS = {
     "battery_voltage": {"name": "Batteriespannung", "unit": "V", "device_class": "voltage", "state_class": "measurement", "precision": 1},
     "battery_capacity": {"name": "Batteriekapazität", "unit": "%", "device_class": "battery", "state_class": "measurement"},
     "battery_series_count": {"name": "Batterie Serienanzahl", "entity_category": "diagnostic"},
-    "battery_charging_current_tentative": {"name": "Batterie Ladestrom (vorläufig)", "unit": "A", "device_class": "current", "state_class": "measurement", "entity_category": "diagnostic"},
-    "battery_discharging_current_tentative": {"name": "Batterie Entladestrom (vorläufig)", "unit": "A", "device_class": "current", "state_class": "measurement", "entity_category": "diagnostic"},
+    "battery_charging_current_tentative": {"name": "Batterie Ladestrom", "unit": "A", "device_class": "current", "state_class": "measurement", "entity_category": "diagnostic"},
+    "battery_discharging_current_tentative": {"name": "Batterie Entladestrom", "unit": "A", "device_class": "current", "state_class": "measurement", "entity_category": "diagnostic"},
     "battery_dc_bus_voltage": {"name": "Batterie DC-Bus-Spannung", "unit": "V", "device_class": "voltage", "state_class": "measurement", "entity_category": "diagnostic"},
-    "battery_flags_1": {"name": "Batterie Flags 1", "entity_category": "diagnostic"},
-    "battery_flags_2": {"name": "Batterie Flags 2", "entity_category": "diagnostic"},
+    "battery_flags_1": {"name": "Batterie Statusbits 1", "entity_category": "diagnostic"},
+    "battery_flags_2": {"name": "Batterie Statusbits 2", "entity_category": "diagnostic"},
 
     # PV (HPV)
     "pv_voltage": {"name": "PV-Spannung", "unit": "V", "device_class": "voltage", "state_class": "measurement", "precision": 1},
     "pv_current": {"name": "PV-Strom", "unit": "A", "device_class": "current", "state_class": "measurement"},
     "pv_power": {"name": "PV-Leistung", "unit": "W", "device_class": "power", "state_class": "measurement"},
-    "pv_operating_mode_tentative": {"name": "PV Betriebsmodus (vorläufig)", "entity_category": "diagnostic"},
+    "pv_operating_mode_tentative": {"name": "PV Betriebsmodus", "entity_category": "diagnostic"},
     "pv_max_voltage": {"name": "PV Max-Spannung", "unit": "V", "entity_category": "diagnostic", "precision": 1},
     "pv_max_power": {"name": "PV Max-Leistung", "unit": "W", "entity_category": "diagnostic"},
-    "pv_raw_3": {"name": "PV Rohfeld 3", "entity_category": "diagnostic"},
-    "pv_raw_4": {"name": "PV Rohfeld 4", "entity_category": "diagnostic"},
-    "pv_raw_7": {"name": "PV Rohfeld 7", "entity_category": "diagnostic"},
+    "pv_raw_3": {"name": "PV Zusatzwert 3", "entity_category": "diagnostic"},
+    "pv_raw_4": {"name": "PV Zusatzwert 4", "entity_category": "diagnostic"},
+    "pv_raw_7": {"name": "PV Zusatzwert 7", "entity_category": "diagnostic"},
 
     # Temperaturen & Lüfter (HTEMP)
     "pv_temperature": {"name": "PV-Temperatur", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
     "inverter_temperature": {"name": "Wechselrichter-Temperatur", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
     "boost_temperature": {"name": "Boost-Temperatur", "unit": "°C", "device_class": "temperature", "state_class": "measurement"},
-    "secondary_temperature_tentative": {"name": "Sekundärtemperatur (vorläufig)", "unit": "°C", "device_class": "temperature", "state_class": "measurement", "entity_category": "diagnostic"},
-    "fan_state_tentative": {"name": "Lüfterstatus (vorläufig)", "entity_category": "diagnostic"},
-    "fan_1_speed_raw": {"name": "Lüfter 1 Rohwert", "entity_category": "diagnostic"},
-    "fan_2_speed_raw": {"name": "Lüfter 2 Rohwert", "entity_category": "diagnostic"},
-    "temperature_flags": {"name": "Temperatur-Flags", "entity_category": "diagnostic"},
+    "secondary_temperature_tentative": {"name": "Zusatztemperatur", "unit": "°C", "device_class": "temperature", "state_class": "measurement", "entity_category": "diagnostic"},
+    "fan_state_tentative": {"name": "Lüfterstatus", "entity_category": "diagnostic"},
+    "fan_1_speed_raw": {"name": "Lüfter 1 Drehzahl", "entity_category": "diagnostic"},
+    "fan_2_speed_raw": {"name": "Lüfter 2 Drehzahl", "entity_category": "diagnostic"},
+    "temperature_flags": {"name": "Temperatur-Statusbits", "entity_category": "diagnostic"},
 
     # Ertrag & Zeit (HGEN)
     "pv_energy_today": {"name": "PV-Energie heute", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
@@ -551,52 +563,52 @@ SENSORS = {
     "pv_energy_total": {"name": "PV-Energie gesamt", "unit": "kWh", "device_class": "energy", "state_class": "total_increasing"},
     "inverter_date": {"name": "Wechselrichter Datum", "icon": "mdi:calendar", "entity_category": "diagnostic"},
     "inverter_time": {"name": "Wechselrichter Uhrzeit", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
-    "generation_flags": {"name": "Ertrags-Flags", "entity_category": "diagnostic"},
+    "generation_flags": {"name": "Ertrag-Statusbits", "entity_category": "diagnostic"},
 
     # Firmware & Geräteinfo (HIMSG1 / HIMSG2)
     "software_version": {"name": "Software-Version", "entity_category": "diagnostic"},
     "software_date": {"name": "Software-Datum", "entity_category": "diagnostic"},
     "firmware_variant": {"name": "Firmware-Variante", "entity_category": "diagnostic"},
-    "himsg2_raw": {"name": "HIMSG2 Rohdaten", "entity_category": "diagnostic", "attributes_topic": "himsg2"},
+    "himsg2_raw": {"name": "Geräteinfo 2 (Rohdaten)", "entity_category": "diagnostic", "attributes_topic": "himsg2"},
 
     # EEPROM-Konfigurationsblöcke (mit allen Einzelfeldern als HA-Attribute)
-    "heep1_raw": {"name": "HEEP1 Konfiguration", "entity_category": "diagnostic", "attributes_topic": "heep1"},
-    "heep2_raw": {"name": "HEEP2 Konfiguration", "entity_category": "diagnostic", "attributes_topic": "heep2"},
-    "heep3_raw": {"name": "HEEP3 Konfiguration", "entity_category": "diagnostic", "attributes_topic": "heep3"},
+    "heep1_raw": {"name": "Speicherblock HEEP1", "entity_category": "diagnostic", "attributes_topic": "heep1"},
+    "heep2_raw": {"name": "Speicherblock HEEP2", "entity_category": "diagnostic", "attributes_topic": "heep2"},
+    "heep3_raw": {"name": "Speicherblock HEEP3", "entity_category": "diagnostic", "attributes_topic": "heep3"},
 
-    # Verbleibende, noch nicht zugeordnete Felder aus HEEP2 / HEEP3
-    "heep2_voltage_01": {"name": "HEEP2 Feld 01 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
-    "heep2_voltage_03": {"name": "HEEP2 Feld 03 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
-    "heep2_voltage_07": {"name": "HEEP2 Feld 07 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
-    "heep2_window_12": {"name": "HEEP2 Feld 12 Zeitfenster", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
-    "heep2_window_14": {"name": "HEEP2 Feld 14 Zeitfenster", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
-    "heep2_voltage_15": {"name": "HEEP2 Feld 15 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
-    "heep3_voltage_04": {"name": "HEEP3 Feld 04 Spannung", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
-    "heep3_rated_power_05": {"name": "HEEP3 Feld 05 Leistung", "unit": "W", "entity_category": "diagnostic"},
+    # Verbleibende, noch nicht fest zugeordnete Felder aus HEEP2 / HEEP3
+    "heep2_voltage_01": {"name": "Spannungsschwelle HEEP2[1] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
+    "heep2_voltage_03": {"name": "Spannungsschwelle HEEP2[3] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
+    "heep2_voltage_07": {"name": "Spannungsschwelle HEEP2[7] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
+    "heep2_window_12": {"name": "Zeitfenster HEEP2[12] (prüfen)", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
+    "heep2_window_14": {"name": "Zeitfenster HEEP2[14] (prüfen)", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
+    "heep2_voltage_15": {"name": "Spannungsschwelle HEEP2[15] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
+    "heep3_voltage_04": {"name": "Spannungsschwelle HEEP3[4] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
+    "heep3_rated_power_05": {"name": "Nennleistung HEEP3[5]", "unit": "W", "entity_category": "diagnostic"},
 
     # Rückmeldung für gesendete Steuerbefehle
-    "last_command_status": {"name": "Letzter Steuerbefehl Status", "icon": "mdi:message-check-outline", "entity_category": "diagnostic"},
+    "last_command_status": {"name": "Letzter Steuerbefehl", "icon": "mdi:message-check-outline", "entity_category": "diagnostic"},
 }
 
 SELECTS = {
     "output_priority": {"name": "Menü 01: Ausgangspriorität", "options": ["SUB", "SBU", "SUF", "PEC"], "icon": "mdi:power-flow"},
     "max_total_charge_current": {"name": "Menü 02: Gesamt-Ladestrom", "options": ["10A", "20A", "30A", "40A", "50A"], "icon": "mdi:battery-charging-high"},
-    "ac_input_range": {"name": "Menü 03: AC Eingang", "options": ["Appliance (APL)", "UPS"], "icon": "mdi:current-ac"},
+    "ac_input_range": {"name": "Menü 03: AC-Eingangsbereich", "options": ["Appliance (APL)", "UPS"], "icon": "mdi:current-ac"},
     "max_utility_charge_current": {"name": "Menü 11: Netz-Ladestrom", "options": ["2A", "10A", "20A", "30A"], "icon": "mdi:current-dc"},
     "charger_priority": {"name": "Menü 16: Ladequelle", "options": ["CSO", "SNU", "0S0", "Sot"], "icon": "mdi:battery-charging"},
 }
 
 NUMBERS = {
-    "back_to_grid_voltage": {"name": "Menü 12: SBU Rückkehr zum Netz", "min": 22.0, "max": 25.5, "step": 0.5, "unit": "V", "icon": "mdi:flash-alert"},
-    "back_to_battery_voltage": {"name": "Menü 13: SBU Rückkehr zur Batterie", "min": 24.0, "max": 29.0, "step": 0.5, "unit": "V", "icon": "mdi:battery-arrow-up"},
-    "bulk_charging_voltage": {"name": "Menü 26: Bulk Ladespannung (CV)", "min": 24.0, "max": 30.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-charging-100"},
-    "floating_charging_voltage": {"name": "Menü 27: Floating Ladespannung", "min": 24.0, "max": 30.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-charging-outline"},
-    "low_dc_cutoff_voltage": {"name": "Menü 29: Low DC Abschaltspannung", "min": 20.0, "max": 26.0, "step": 0.1, "unit": "V", "icon": "mdi:power-plug-off"},
+    "back_to_grid_voltage": {"name": "Menü 12: Rückkehr zum Netz", "min": 22.0, "max": 25.5, "step": 0.5, "unit": "V", "icon": "mdi:flash-alert"},
+    "back_to_battery_voltage": {"name": "Menü 13: Rückkehr zur Batterie", "min": 24.0, "max": 29.0, "step": 0.5, "unit": "V", "icon": "mdi:battery-arrow-up"},
+    "bulk_charging_voltage": {"name": "Menü 26: Bulk-Ladespannung", "min": 24.0, "max": 30.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-charging-100"},
+    "floating_charging_voltage": {"name": "Menü 27: Float-Ladespannung", "min": 24.0, "max": 30.0, "step": 0.1, "unit": "V", "icon": "mdi:battery-charging-outline"},
+    "low_dc_cutoff_voltage": {"name": "Menü 29: DC-Abschaltspannung", "min": 20.0, "max": 26.0, "step": 0.1, "unit": "V", "icon": "mdi:power-plug-off"},
 }
 
 TEXTS = {
     "set_time": {
-        "name": "Uhrzeit setzen (DAT, ungetestet)",
+        "name": "Uhrzeit setzen",
         "icon": "mdi:clock-edit-outline",
         "mode": "text",
     },
@@ -604,15 +616,15 @@ TEXTS = {
 
 BUTTONS = {
     "set_time_1205": {
-        "name": "AC-Fenster 12:05 setzen (ungetestet)",
-        "icon": "mdi:power-plug",
+        "name": "Uhrzeit auf 12:05 setzen",
+        "icon": "mdi:clock-start",
     },
     "sync_time_now": {
-        "name": "Uhr auf Echtzeit synchronisieren (ungetestet)",
+        "name": "Uhrzeit mit Systemzeit abgleichen",
         "icon": "mdi:clock-check-outline",
     },
     "refresh_settings": {
-        "name": "Einstellungen (HEEP1–3) jetzt neu lesen",
+        "name": "Speicherblöcke (HEEP1–3) neu lesen",
         "icon": "mdi:refresh",
     },
 }
@@ -796,10 +808,12 @@ def main():
                             pending[topic.split("/")[-1]] = payload
 
                         if pending:
+                            force_hgen_poll = False
                             for command_key, payload in pending.items():
                                 if command_key == "refresh_settings":
                                     force_info_poll = True
                                     force_settings_poll = True
+                                    force_hgen_poll = True
                                     state["last_command_status"] = "Aktualisierung angefordert"
                                     continue
 
@@ -838,14 +852,16 @@ def main():
 
                                     if resp.startswith("(ACK"):
                                         if command_key in ("set_time", "sync_time_now", "set_time_1205"):
-                                            ts_raw = rs232_cmd[len("DAT"):]
+                                            ts_raw = rs232_cmd[len("^S???DAT"):]
                                             state["set_time"] = datetime.strptime(ts_raw, "%y%m%d%H%M%S").strftime("%d.%m.%Y %H:%M:%S")
+                                            force_hgen_poll = True
                                         elif command_key in NUMBERS:
                                             state[command_key] = parse_float(payload)
+                                            force_settings_poll = True
                                         else:
                                             state[command_key] = payload
+                                            force_settings_poll = True
                                         state["last_command_status"] = f"ACK: {rs232_cmd}"[:250]
-                                        force_settings_poll = True
                                     else:
                                         state["last_command_status"] = f"ABGELEHNT: {rs232_cmd} -> {resp}"[:250]
                                 except Exception as ex:
@@ -865,6 +881,14 @@ def main():
                                     force_settings_poll = False
                                 if errs:
                                     print(f"HEEP-Lesefehler nach Befehl: {errs}", flush=True)
+
+                            if force_hgen_poll:
+                                time.sleep(0.3)
+                                try:
+                                    hgen_resp = query(ser, "HGEN", use_crc=False, verify_crc=False)
+                                    state.update(parse_hgen(hgen_resp))
+                                except Exception as ex:
+                                    print(f"HGEN-Lesefehler nach Zeitbefehl: {ex}", flush=True)
 
                             publish_state(mqtt_client, args, state, cached_attrs)
 
