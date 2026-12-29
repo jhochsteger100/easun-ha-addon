@@ -151,6 +151,7 @@ COMMAND_MAP = {
     "set_time": build_set_time_cmd,
     "sync_time_now": lambda _val: f"^S???DAT{local_now().strftime('%y%m%d%H%M%S')}",
     "set_time_1205": lambda _val: f"^S???DAT{local_now().replace(hour=12, minute=5, second=0, microsecond=0).strftime('%y%m%d%H%M%S')}",
+    "set_time_1305": lambda _val: f"^S???DAT{local_now().replace(hour=13, minute=5, second=0, microsecond=0).strftime('%y%m%d%H%M%S')}",
 }
 
 # ---------------------------------------------------------------------------
@@ -619,6 +620,10 @@ BUTTONS = {
         "name": "Uhrzeit auf 12:05 setzen",
         "icon": "mdi:clock-start",
     },
+    "set_time_1305": {
+        "name": "Uhrzeit auf 13:05 setzen",
+        "icon": "mdi:clock-end",
+    },
     "sync_time_now": {
         "name": "Uhrzeit mit Systemzeit abgleichen",
         "icon": "mdi:clock-check-outline",
@@ -851,7 +856,7 @@ def main():
                                     print(f"Antwort: {resp!r}", flush=True)
 
                                     if resp.startswith("(ACK"):
-                                        if command_key in ("set_time", "sync_time_now", "set_time_1205"):
+                                        if command_key in ("set_time", "sync_time_now", "set_time_1205", "set_time_1305"):
                                             ts_raw = rs232_cmd[len("^S???DAT"):]
                                             state["set_time"] = datetime.strptime(ts_raw, "%y%m%d%H%M%S").strftime("%d.%m.%Y %H:%M:%S")
                                             force_hgen_poll = True
