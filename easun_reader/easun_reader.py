@@ -22,6 +22,10 @@ COMMAND_QUEUE = queue.Queue()
 OUTPUT_PRIORITY_BY_CODE = {"0": "SUB", "1": "SBU", "2": "SUF", "3": "PEC"}
 AC_INPUT_RANGE_BY_CODE = {"0": "Appliance (APL)", "1": "UPS"}
 CHARGER_PRIORITY_BY_CODE = {"0": "CSO", "1": "SNU", "2": "0S0", "3": "Sot"}
+OPERATING_MODE_BY_CODE = {"L": "Netzbetrieb", "B": "Batteriebetrieb", "S": "Standby"}
+
+# Ab dieser gemessenen Spannung gilt der AC-Ausgang als eingeschaltet
+AC_OUTPUT_ON_VOLTAGE = 50.0
 
 # Alte, nicht unterstützte oder jetzt als Steuerung geführte HA-Entitäten bereinigen
 DEPRECATED_ENTITIES = [
@@ -31,6 +35,7 @@ DEPRECATED_ENTITIES = [
     ("sensor", "heep1_voltage_16"),
     ("sensor", "heep2_voltage_04"),
     ("sensor", "heep2_voltage_05"),
+    ("sensor", "heep2_window_14"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -65,6 +70,15 @@ def format_hgen_datetime(date_str: str, time_str: str):
         except ValueError:
             continue
     return None
+
+def format_window(raw: str) -> str:
+    return f"{raw[:2]}-{raw[2:4]}"
+
+def build_output_window_cmd(val: str) -> str:
+    start, stop = (int(h) for h in val.split("-"))
+    if not (0 <= start <= 23 and 0 <= stop <= 23):
+        raise ValueError(f"Ungültiges Zeitfenster: {val!r} (z. B. '11-22', '00-00' = kein Zeitplan)")
+    return f"^S???DALT{start:02d}00-{stop:02d}00"
 
 def build_set_time_cmd(val: str) -> str:
     s = val.strip()
@@ -148,6 +162,11 @@ COMMAND_MAP = {
     "bulk_charging_voltage": lambda val: fmt_voltage("PCVV", val),
     "floating_charging_voltage": lambda val: fmt_voltage("PBFT", val),
     "low_dc_cutoff_voltage": lambda val: fmt_voltage("PSDV", val),
+    "ac_output": {
+        "ON": "MAINREMOTESW1",
+        "OFF": "MAINREMOTESW0",
+    },
+    "output_window": build_output_window_cmd,
     "set_time": build_set_time_cmd,
     "sync_time_now": lambda _val: f"^S???DAT{local_now().strftime('%y%m%d%H%M%S')}",
     "set_time_1205": lambda _val: f"^S???DAT{local_now().replace(hour=12, minute=5, second=0, microsecond=0).strftime('%y%m%d%H%M%S')}",
@@ -183,6 +202,15 @@ def parse_hop(response: str):
         "rated_power": int(f[6]),
         "output_current": float(f[7]),
         "output_status_code": f[8],
+        "ac_output": "ON" if float(f[0]) >= AC_OUTPUT_ON_VOLTAGE else "OFF",
+    }
+
+def parse_hsts(response: str):
+    f = fields(response)
+    require_count("HSTS", f, 2)
+    return {
+        "operating_mode": OPERATING_MODE_BY_CODE.get(f[1][0], f[1][0]),
+        "status_raw": " ".join(f),
     }
 
 def parse_hgrid(response: str):
@@ -341,8 +369,8 @@ def parse_heep2(response: str):
         "heep2_voltage_01": float(f[1]),
         "heep2_voltage_03": float(f[3]),
         "heep2_voltage_07": float(f[7]),
-        "heep2_window_12": f[12],
-        "heep2_window_14": f[14],
+        "heep2_window_12": format_window(f[12]),
+        "output_window": format_window(f[14]),
         "heep2_voltage_15": float(f[15]),
         "_attrs_heep2": {
             "f00_flag": int(f[0]),
@@ -390,6 +418,7 @@ def parse_heep3(response: str):
     }
 
 TELEMETRY_COMMANDS = {
+    "HSTS": parse_hsts,
     "HOP": parse_hop,
     "HGRID": parse_hgrid,
     "HBAT": parse_hbat,
@@ -515,6 +544,10 @@ SENSORS = {
     "rated_power": {"name": "Nennleistung", "unit": "VA", "entity_category": "diagnostic"},
     "output_status_code": {"name": "Ausgang Statuscode", "entity_category": "diagnostic"},
 
+    # Status (HSTS)
+    "operating_mode": {"name": "Betriebsmodus", "icon": "mdi:state-machine"},
+    "status_raw": {"name": "Status (Rohdaten)", "entity_category": "diagnostic"},
+
     # Netz (HGRID)
     "grid_voltage": {"name": "Netzspannung", "unit": "V", "device_class": "voltage", "state_class": "measurement"},
     "grid_frequency": {"name": "Netzfrequenz", "unit": "Hz", "device_class": "frequency", "state_class": "measurement"},
@@ -581,8 +614,7 @@ SENSORS = {
     "heep2_voltage_01": {"name": "Spannungsschwelle HEEP2[1] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
     "heep2_voltage_03": {"name": "Spannungsschwelle HEEP2[3] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
     "heep2_voltage_07": {"name": "Spannungsschwelle HEEP2[7] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
-    "heep2_window_12": {"name": "Zeitfenster HEEP2[12] (prüfen)", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
-    "heep2_window_14": {"name": "Zeitfenster HEEP2[14] (prüfen)", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
+    "heep2_window_12": {"name": "Menü 48/49: AC-Ausgang Zeitplan (prüfen)", "icon": "mdi:clock-outline", "entity_category": "diagnostic"},
     "heep2_voltage_15": {"name": "Spannungsschwelle HEEP2[15] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
     "heep3_voltage_04": {"name": "Spannungsschwelle HEEP3[4] (prüfen)", "unit": "V", "device_class": "voltage", "entity_category": "diagnostic", "precision": 1},
     "heep3_rated_power_05": {"name": "Nennleistung HEEP3[5]", "unit": "W", "entity_category": "diagnostic"},
@@ -607,7 +639,17 @@ NUMBERS = {
     "low_dc_cutoff_voltage": {"name": "Menü 29: DC-Abschaltspannung", "min": 20.0, "max": 26.0, "step": 0.1, "unit": "V", "icon": "mdi:power-plug-off"},
 }
 
+SWITCHES = {
+    "ac_output": {"name": "AC-Ausgang 230V", "icon": "mdi:power-socket-de"},
+}
+
 TEXTS = {
+    "output_window": {
+        "name": "Menü 67/68: Ausgang Zeitfenster",
+        "icon": "mdi:clock-outline",
+        "mode": "text",
+        "pattern": "^([01][0-9]|2[0-3])-([01][0-9]|2[0-3])$",
+    },
     "set_time": {
         "name": "Uhrzeit setzen",
         "icon": "mdi:clock-edit-outline",
@@ -721,6 +763,19 @@ def publish_discovery(client, args):
         }
         client.publish(f"{args.discovery_prefix}/number/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
 
+    for key, switch in SWITCHES.items():
+        config = {
+            "name": switch["name"],
+            "unique_id": f"{args.device_id}_{key}",
+            "state_topic": state_topic,
+            "command_topic": f"{args.mqtt_topic}/set/{key}",
+            "value_template": f"{{{{ value_json.get('{key}') }}}}",
+            "icon": switch["icon"],
+            "availability_topic": availability_topic,
+            "device": device,
+        }
+        client.publish(f"{args.discovery_prefix}/switch/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
+
     for key, txt in TEXTS.items():
         config = {
             "name": txt["name"],
@@ -733,6 +788,8 @@ def publish_discovery(client, args):
             "availability_topic": availability_topic,
             "device": device,
         }
+        if "pattern" in txt:
+            config["pattern"] = txt["pattern"]
         client.publish(f"{args.discovery_prefix}/text/{args.device_id}/{key}/config", json.dumps(config), qos=1, retain=True)
 
     for key, btn in BUTTONS.items():
@@ -863,7 +920,7 @@ def main():
                                         elif command_key in NUMBERS:
                                             state[command_key] = parse_float(payload)
                                             force_settings_poll = True
-                                        else:
+                                        elif command_key not in SWITCHES:
                                             state[command_key] = payload
                                             force_settings_poll = True
                                         state["last_command_status"] = f"ACK: {rs232_cmd}"[:250]
